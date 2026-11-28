@@ -274,10 +274,20 @@ impl PreparedTables {
             }
         }
         let stats = Arc::new(super::Stats::default());
+        let numa_node = crate::numa::device_numa_node(manifest.device);
+        let max_gather_threads =
+            reader::gather_thread_cap(crate::numa::domain_cpu_count(numa_node), 1, 1);
         let readers = self
             .data
             .iter()
-            .map(|data| reader::Reader::resident(data.clone(), stats.clone()))
+            .map(|data| {
+                reader::Reader::resident_with_numa(
+                    data.clone(),
+                    stats.clone(),
+                    numa_node,
+                    max_gather_threads,
+                )
+            })
             .collect();
         Ok(Binding {
             shared: Shared::with_readers(
@@ -288,6 +298,7 @@ impl PreparedTables {
                 manifest.context,
                 manifest.device,
                 stats,
+                numa_node,
             )?,
             rank: 0,
             events: handles,

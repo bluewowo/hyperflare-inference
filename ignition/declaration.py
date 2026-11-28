@@ -12,8 +12,15 @@ from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field, fields, replace
 import math
 from types import MappingProxyType
+from typing import Protocol
 
 from ignition.components.capacity import request_capacity
+
+
+class ReplicatedAttentionBytes(Protocol):
+    """Per-rank replicated attention weight bytes added under `--row-shard-attention`."""
+
+    def __call__(self, world_size: int, *, prompt_logprobs: bool = False, mtp_only: bool = False) -> int: ...
 
 @dataclass(frozen=True)
 class SamplingRange:
@@ -97,6 +104,40 @@ class Checkpoint:
     served_model_name: str = ""
 
 
+def parse_copy_verify_shapes(spec) -> tuple[tuple[int, int], ...]:
+    """Parse comma-separated ``BxW`` wide copy-verify shapes (e.g. ``1x16,1x24,2x16,4x16``)."""
+    if spec is None:
+        return ()
+    if isinstance(spec, (tuple, list)):
+        shapes = tuple(tuple(shape) for shape in spec)
+        if any(len(shape) != 2 or any(type(v) is not int or v < 1 for v in shape) for shape in shapes):
+            raise ValueError("copy_verify_shapes entries must be positive (batch, width) integer pairs")
+        if len(set(shapes)) != len(shapes):
+            raise ValueError("copy_verify_shapes must not contain duplicate (batch, width) pairs")
+        return shapes
+    if not isinstance(spec, str):
+        raise ValueError("copy_verify_shapes must be a string or tuple of (batch, width) pairs")
+    text = spec.strip()
+    if not text or text.lower() in ("off", "none"):
+        return ()
+    parsed = []
+    for raw in text.split(","):
+        token = raw.strip().lower()
+        if not token:
+            raise ValueError(f"empty entry in copy_verify_shapes: {spec!r}")
+        parts = token.split("x")
+        if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+            raise ValueError(f"invalid copy_verify_shapes entry {raw!r}; expected BxW such as 1x16,1x24,2x16,4x16")
+        batch, width = int(parts[0]), int(parts[1])
+        if batch < 1 or width < 2:
+            raise ValueError(f"invalid copy_verify_shapes entry {raw!r}; batch >= 1 and width >= 2 required")
+        parsed.append((batch, width))
+    shapes = tuple(parsed)
+    if len(set(shapes)) != len(shapes):
+        raise ValueError("copy_verify_shapes must not contain duplicate (batch, width) pairs")
+    return shapes
+
+
 @dataclass(frozen=True)
 class Speculation:
     """Multi-token speculation: how many draft tokens a round verifies and where drafts come from.
@@ -122,10 +163,22 @@ class Speculation:
     method: str | None = None
     mtp_only: bool = False
     draft_body_quantization: str | None = None
+    copy_verify_shapes: tuple[tuple[int, int], ...] = ()
 
     def __post_init__(self):
         if self.mtp_only and self.draft_tokens < 1:
             raise ValueError("--mtp-only requires positive learned draft depth")
+        if self.copy_verify_shapes:
+            shapes = parse_copy_verify_shapes(self.copy_verify_shapes)
+            if self.draft_tokens < 1 or not self.packed_verification:
+                raise ValueError("--copy-verify-shapes requires packed learned speculation with positive draft depth")
+            base_width = self.draft_tokens + 1
+            for batch, width in shapes:
+                if not base_width < width <= 64:
+                    raise ValueError(
+                        f"--copy-verify-shapes width {width} must exceed base width {base_width} and stay within 64"
+                    )
+            object.__setattr__(self, "copy_verify_shapes", shapes)
         if self.method not in (None, "mtp", "dspark", "dflash2"):
             raise ValueError("speculative method must be omitted, mtp, dspark or dflash2")
         if self.vocabulary_parallel_sampling and self.draft_tokens < 1:
@@ -240,6 +293,10 @@ class Recipe:
     `row_shard_prefill_world_sizes` lists the tensor-parallel world sizes (at least two ranks)
     that support reducing prefill branch outputs into contiguous per-rank row shards; empty
     leaves `--row-shard-prefill` unsupported.
+    `replicated_attention_bytes(world_size, *, prompt_logprobs=False, mtp_only=False)` gives
+    the per-rank device weight bytes a row-sharded attention plan loads beside its decode
+    partition, which `weights_bytes` validates and adds when `row_shard_attention=True`; `None`
+    leaves `--row-shard-attention` unsupported.
     """
 
     name: str
@@ -298,6 +355,8 @@ class Recipe:
     vocabulary_parallel_world_sizes: tuple[int, ...] = ()
     # Tensor-parallel world sizes that support row-sharded prefill reductions and gathers.
     row_shard_prefill_world_sizes: tuple[int, ...] = ()
+    # Per-rank device weight bytes added by replicated attention projections under --row-shard-attention.
+    replicated_attention_bytes: ReplicatedAttentionBytes | None = None
 
     def mixed_shapes(self, concurrency, chunk, speculation):
         from ignition.components.capacity import mixed_shapes, serving_modes
@@ -324,6 +383,8 @@ class Recipe:
         if any(type(size) is not int or size < 2 or size not in self.ranks
                for size in self.row_shard_prefill_world_sizes):
             raise ValueError("row_shard_prefill_world_sizes must name tensor-parallel sizes >= 2 declared in ranks")
+        if self.replicated_attention_bytes is not None and not callable(self.replicated_attention_bytes):
+            raise ValueError("replicated_attention_bytes must be callable when provided")
         for name, method in self.speculative_methods.items():
             if name not in ("mtp", "dspark", "dflash2") or set(method.ranks) != set(self.ranks):
                 raise ValueError("speculative methods require known names and every declared tensor-parallel size")
@@ -358,8 +419,13 @@ class Recipe:
         return ranks[world_size] if method is None else method.ranks[world_size]
 
     def weights_bytes(self, checkpoint: Checkpoint, world_size: int, speculation: Speculation | None,
-                      expert_scale_compression: str | None = None) -> int:
-        """Estimate one rank's device weights from the checkpoint's stored tensors and their expansion."""
+                      expert_scale_compression: str | None = None, *, row_shard_attention: bool = False,
+                      prompt_logprobs: bool = False) -> int:
+        """Estimate one rank's device weights from the checkpoint's stored tensors and their expansion.
+
+        When `row_shard_attention` is true, validates and adds the recipe's
+        `replicated_attention_bytes` charge (deriving `mtp_only` from `speculation`).
+        """
         learned = speculation is not None
         device_bytes = (checkpoint.device_bytes if expert_scale_compression is None else
                         checkpoint.scale_compressed_device_bytes[expert_scale_compression])
@@ -367,8 +433,18 @@ class Recipe:
         method = None if speculation is None else self.speculative_methods.get(speculation.method)
         if method is not None and method.draft_bytes is not None:
             draft_bytes = method.draft_bytes
+        replicated = 0
+        if row_shard_attention:
+            if self.replicated_attention_bytes is None:
+                raise ValueError("row_shard_attention requires a recipe declaring replicated_attention_bytes")
+            mtp_only = speculation is not None and speculation.mtp_only
+            replicated = self.replicated_attention_bytes(
+                world_size, prompt_logprobs=prompt_logprobs, mtp_only=mtp_only
+            )
+            if type(replicated) is not int or replicated < 0:
+                raise ValueError("replicated_attention_bytes must return a non-negative integer")
         return -(-(device_bytes + checkpoint.expansion_bytes - checkpoint.draft_bytes
-                   + (draft_bytes if learned else 0)) // world_size)
+                   + (draft_bytes if learned else 0)) // world_size) + replicated
 
     def live_rows(self, concurrency: int, speculation: Speculation | None) -> int:
         """Permanently backed null, live, and speculative execution rows."""

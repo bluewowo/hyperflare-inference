@@ -159,19 +159,75 @@ impl DecodedHistory {
         (output, count)
     }
 
-    pub(crate) fn lookup(&self, context: &[u32], maximum: usize) -> (Vec<i64>, usize) {
-        if maximum == 0 { return (vec![-1; maximum.min(super::speculation::COPY_DRAFT_CAPACITY)], 0) }
+    fn continuation_len(&self, mut position: u64, length: usize, maximum: usize) -> usize {
+        for _ in 0..length {
+            position = self.token(position).expect("indexed context is retained").next;
+        }
+        let cap = maximum.min(super::speculation::COPY_DRAFT_CAPACITY);
+        let mut count = 0;
+        while count < cap {
+            let Some(token) = self.token(position) else { break };
+            count += 1;
+            position = token.next;
+        }
+        count
+    }
+
+    pub(crate) fn lookup_min_match_len(
+        &self,
+        context: &[u32],
+        maximum: usize,
+        min_match_len: usize,
+    ) -> (Vec<i64>, usize, usize) {
+        let cap = maximum.min(super::speculation::COPY_DRAFT_CAPACITY);
+        if cap == 0 || min_match_len > 8 {
+            return (vec![-1; cap], 0, 0);
+        }
         if context.len() >= 8 {
             if let Some(&position) = self.eight.get(&Key(context[context.len() - 8..].try_into().unwrap())) {
-                return self.continuation(position, 8, maximum);
+                let (tokens, count) = self.continuation(position, 8, cap);
+                return (tokens, count, 8);
             }
         }
-        if context.len() >= 4 {
+        if min_match_len <= 4 && context.len() >= 4 {
             if let Some(&position) = self.four.get(&Key(context[context.len() - 4..].try_into().unwrap())) {
-                return self.continuation(position, 4, maximum);
+                let (tokens, count) = self.continuation(position, 4, cap);
+                return (tokens, count, 4);
             }
         }
-        (vec![-1; maximum.min(super::speculation::COPY_DRAFT_CAPACITY)], 0)
+        (vec![-1; cap], 0, 0)
+    }
+
+    pub(crate) fn match_stats_min_match_len(
+        &self,
+        context: &[u32],
+        maximum: usize,
+        min_match_len: usize,
+    ) -> (usize, usize) {
+        let cap = maximum.min(super::speculation::COPY_DRAFT_CAPACITY);
+        if cap == 0 || min_match_len > 8 {
+            return (0, 0);
+        }
+        if context.len() >= 8 {
+            if let Some(&position) = self.eight.get(&Key(context[context.len() - 8..].try_into().unwrap())) {
+                return (self.continuation_len(position, 8, cap), 8);
+            }
+        }
+        if min_match_len <= 4 && context.len() >= 4 {
+            if let Some(&position) = self.four.get(&Key(context[context.len() - 4..].try_into().unwrap())) {
+                return (self.continuation_len(position, 4, cap), 4);
+            }
+        }
+        (0, 0)
+    }
+
+    pub(crate) fn lookup_with_match_len(&self, context: &[u32], maximum: usize) -> (Vec<i64>, usize, usize) {
+        self.lookup_min_match_len(context, maximum, 4)
+    }
+
+    pub(crate) fn lookup(&self, context: &[u32], maximum: usize) -> (Vec<i64>, usize) {
+        let (tokens, count, _) = self.lookup_with_match_len(context, maximum);
+        (tokens, count)
     }
 }
 
@@ -197,6 +253,10 @@ mod tests {
         assert_eq!(cache.lookup(&[5, 6, 7, 8], 1), (vec![90], 1));
         assert_eq!(cache.lookup(&[5, 6, 7, 8], 0), (vec![], 0));
         assert_eq!(cache.lookup(&[6, 7, 8], 7), (vec![-1; 7], 0));
+        // Requiring an 8-gram skips noisy 4-gram matches while preserving 8-gram matches.
+        assert_eq!(cache.lookup_min_match_len(&[5, 6, 7, 8], 7, 8), (vec![-1; 7], 0, 0));
+        assert_eq!(cache.match_stats_min_match_len(&[5, 6, 7, 8], 7, 8), (0, 0));
+        assert_eq!(cache.match_stats_min_match_len(&[1, 2, 3, 4, 5, 6, 7, 8], 7, 8), (7, 8));
     }
 
     #[test]

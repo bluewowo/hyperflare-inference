@@ -55,10 +55,143 @@ fn equal_counts_from_different_cohorts_and_different_logical_prefixes_are_not_pr
     ready(&mut s, &handles);
     let candidate = Candidate { host_lengths: None, draft_tokens: 0, kind: GraphKind::Speculative, mask: 1 << handles[0].slot,
         batch: 1, capacity: 1, packed_token_capacity: 1, prefill_capacity: 0, prefill_slot: None,
-        work: 0, duration_ns: MS, rate: ValueRate::new(MS, 1.0, 0.0), feedback: true,
+        work: 0, duration_ns: MS, expected: 1.0, rate: ValueRate::new(MS, 1.0, 0.0), feedback: true,
         };
     assert!(!s.dominates_padding(candidate, Candidate { batch: 4, capacity: 4, draft_tokens: 3, packed_token_capacity: 16, ..candidate }));
     assert!(!s.dominates_padding(candidate, Candidate { batch: 4, packed_token_capacity: 4, mask: 1 << handles[1].slot, ..candidate }));
+}
+
+#[test]
+fn tight_batch_prunes_wider_padded_ragged_speculative_shapes_for_active_cohort() {
+    // Reproduces disjoint ragged token budgets across batch buckets (e.g., B=4 P=[5,8,13,20,32]
+    // vs wider padded B=8 P=[9,11,14,18,24,31,64]): a 4-request cohort must stay on tight B=4
+    // even if a wider padded batch reports a faster duration at an intermediate P=11.
+    let mut s = engine(8, true);
+    let b4_shapes = [5usize, 8, 13, 20, 32];
+    let b8_shapes = [9usize, 11, 14, 18, 24, 31, 64];
+    let mut graphs = super::tests::duration_graphs(8);
+    graphs.retain(|g| g.batch_capacity != 6 && !(g.kind == GraphKind::Speculative && g.token_capacity > 1));
+    let mut allocations = Vec::new();
+    for &p in &b4_shapes {
+        allocations.push((4, 7, 8, p, crate::execution::PrefixAllocation::Gpu));
+        graphs.push(crate::execution::GraphDescriptor {
+            tuned_bindings: vec![],
+            confidence_width: 7,
+            draft_tokens: 7,
+            draft_source: None,
+            packed_token_capacity: p,
+            name: format!("packed-speculative4x8-drafts7-tokens{p}"),
+            kind: GraphKind::Speculative,
+            sampling_mode: SamplingMode::General,
+            handle: 1,
+            batch_capacity: 4,
+            token_capacity: 8,
+            prefill_capacity: 0,
+            estimated_duration_ns: 11 * MS,
+            input_bindings: vec![],
+        });
+    }
+    for &p in &b8_shapes {
+        allocations.push((8, 7, 8, p, crate::execution::PrefixAllocation::Gpu));
+        graphs.push(crate::execution::GraphDescriptor {
+            tuned_bindings: vec![],
+            confidence_width: 7,
+            draft_tokens: 7,
+            draft_source: None,
+            packed_token_capacity: p,
+            name: format!("packed-speculative8x8-drafts7-tokens{p}"),
+            kind: GraphKind::Speculative,
+            sampling_mode: SamplingMode::General,
+            handle: 1,
+            batch_capacity: 8,
+            token_capacity: 8,
+            prefill_capacity: 0,
+            // Deliberately faster than B=4 to prove pruning blocks padded batch leakage.
+            estimated_duration_ns: if p == 11 { 7 * MS } else { 10 * MS },
+            input_bindings: vec![],
+        });
+    }
+    s.capabilities.speculative_allocations = allocations;
+    s.measured_graph_durations(&graphs).unwrap();
+    s.enable_speculation(&[1, 8]).unwrap();
+
+    let handles = (0..4).map(|id| add(&mut s, id, 64, 4096)).collect::<Vec<_>>();
+    ready(&mut s, &handles);
+
+    let (values, age, _) = s.lane_values(s.window_remaining().unwrap());
+    let mut candidates = Vec::new();
+    s.candidates(&mut candidates, &values, age);
+    assert!(
+        candidates.iter().any(|c| c.kind == GraphKind::Speculative && c.batch == 8 && c.packed_token_capacity == 11),
+        "setup must expose padded B=8 P=11 candidate before pruning"
+    );
+    let count = s.prune_padding(&mut candidates);
+    let retained = &candidates[..count];
+    assert!(
+        retained.iter().any(|c| c.kind == GraphKind::Speculative && c.batch == 4 && c.packed_token_capacity == 13),
+        "tight B=4 ragged shapes must survive pruning"
+    );
+    assert!(
+        !retained.iter().any(|c| c.kind == GraphKind::Speculative && c.batch == 8 && c.capacity == 8),
+        "wider padded B=8 must be pruned for C=4 when tight B=4 covers full target token capacity"
+    );
+
+    let plan = s.plan().unwrap();
+    assert_eq!(plan.kind, GraphKind::Speculative);
+    assert_eq!(plan.batch_capacity, 4, "C=4 must select tight B=4, never padded B=8");
+    assert_eq!(plan.lanes.len(), 4);
+
+    // Negative check: when C=6 exceeds B=4, B=8 is no longer padded relative to B=4 and is selected.
+    let more = (4..6).map(|id| add(&mut s, id, 64, 4096)).collect::<Vec<_>>();
+    ready(&mut s, &more);
+    let plan6 = s.plan().unwrap();
+    assert_eq!(plan6.kind, GraphKind::Speculative);
+    assert_eq!(plan6.batch_capacity, 8, "C=6 exceeds B=4 and must be allowed to select B=8");
+    assert_eq!(plan6.lanes.len(), 6);
+}
+
+#[test]
+fn wider_speculative_batch_is_retained_when_tighter_batch_lacks_token_capacity() {
+    let mut s = engine(8, true);
+    let mut graphs = super::tests::duration_graphs(8);
+    graphs.retain(|g| g.batch_capacity != 6 && !(g.kind == GraphKind::Speculative && g.token_capacity > 1));
+    s.capabilities.speculative_allocations = vec![
+        (4, 7, 8, 12, crate::execution::PrefixAllocation::Gpu),
+        (8, 7, 8, 28, crate::execution::PrefixAllocation::Gpu),
+    ];
+    for &(b, p, ns) in &[(4usize, 12usize, 10 * MS), (8, 28, 11 * MS)] {
+        graphs.push(crate::execution::GraphDescriptor {
+            tuned_bindings: vec![],
+            confidence_width: 7,
+            draft_tokens: 7,
+            draft_source: None,
+            packed_token_capacity: p,
+            name: format!("packed-speculative{b}x8-drafts7-tokens{p}"),
+            kind: GraphKind::Speculative,
+            sampling_mode: SamplingMode::General,
+            handle: 1,
+            batch_capacity: b,
+            token_capacity: 8,
+            prefill_capacity: 0,
+            estimated_duration_ns: ns,
+            input_bindings: vec![],
+        });
+    }
+    s.measured_graph_durations(&graphs).unwrap();
+    s.enable_speculation(&[1, 8]).unwrap();
+
+    let handles = (0..4).map(|id| add(&mut s, id, 64, 4096)).collect::<Vec<_>>();
+    ready(&mut s, &handles);
+
+    let (values, age, _) = s.lane_values(s.window_remaining().unwrap());
+    let mut candidates = Vec::new();
+    s.candidates(&mut candidates, &values, age);
+    let count = s.prune_padding(&mut candidates);
+    let retained = &candidates[..count];
+    assert!(
+        retained.iter().any(|c| c.kind == GraphKind::Speculative && c.batch == 8 && c.packed_token_capacity == 28),
+        "B=8 P=28 must remain available when B=4 only offers P=12 < 28"
+    );
 }
 
 #[test]
@@ -1341,7 +1474,7 @@ fn speculative_cohorts_are_selected_by_expected_lane_value() {
                 .observe(speculation::ProposalSource::Mtp, 0, 7, if index >= 6 { 7 } else { 0 }, true, None);
         }
     }
-    for batch in [1, 2, 4, 8] {
+    for batch in [1, 2, 4, 6, 8] {
         for width in [1, 3, 8] {
             set_cost(&mut s, GraphKind::Speculative, batch, width, 200 * MS);
         }
@@ -1805,7 +1938,7 @@ fn mixed_engine(
             .unwrap();
     }
     for &(batch, width, prefill, nanos) in shapes {
-        graphs.push(crate::execution::GraphDescriptor { tuned_bindings: vec![], confidence_width: 0, draft_tokens: 0, packed_token_capacity: 0,
+        graphs.push(crate::execution::GraphDescriptor { tuned_bindings: vec![], confidence_width: 0, draft_tokens: 0, draft_source: None, packed_token_capacity: 0,
             name: format!("mixed-{batch}-{prefill}-{width}"),
             kind: GraphKind::Mixed,
             sampling_mode: SamplingMode::General,
@@ -2378,7 +2511,7 @@ fn mixed_cancellation_keeps_other_rows_live_and_retires_pages_only_after_complet
 }
 
 #[test]
-fn refresh_skips_infeasible_ages_and_resolves_the_oldest_feasible_utility_group() {
+fn refresh_skips_infeasible_shapes_and_ranks_unattempted_tier_by_expected_value() {
     let mut s = engine(1, true);
     let h = add(&mut s, 1, 64, 4096);
     ready(&mut s, &[h]);
@@ -2400,12 +2533,17 @@ fn refresh_skips_infeasible_ages_and_resolves_the_oldest_feasible_utility_group(
     }
     set_cost(&mut s, GraphKind::Speculative, 1, 8, MS / 10);
     assert_eq!(s.plan().unwrap().token_capacity, 8);
-    assert!(s.costs.refresh_order(infeasible) < s.costs.refresh_order(key(2)));
-    assert!(s.costs.refresh_order(key(2)) < s.costs.refresh_order(key(1)));
+    assert_eq!(s.costs.refresh_order(infeasible), (false, 0));
+    assert_eq!(s.costs.refresh_order(key(2)), (false, 0));
+    assert_eq!(s.costs.refresh_order(key(1)), (false, 0));
     s.refresh.credit_ns = refresh::CREDIT_CAP_NS;
     assert_eq!(s.plan().unwrap().origin, PlanOrigin::RefreshStart(key(4)));
     s.costs.record_attempt(key(4));
+    assert_eq!(s.costs.refresh_order(key(4)), (true, s.now_ns));
     assert_eq!(s.plan().unwrap().origin, PlanOrigin::RefreshStart(key(2)));
+    s.costs.record_attempt(key(2));
+    assert_eq!(s.costs.refresh_order(key(2)), (true, s.now_ns));
+    assert_eq!(s.plan().unwrap().origin, PlanOrigin::RefreshStart(key(1)));
 }
 
 #[test]
@@ -2474,7 +2612,7 @@ fn invalid_refresh_timing_pays_isolated_wall_time_once_without_refreshing_cost()
 }
 
 #[test]
-fn ordinary_income_excludes_queued_wall_wait_and_idle_discards_only_positive_credit() {
+fn ordinary_income_excludes_queued_wall_wait_and_idle_retains_credit_while_abort_discards_positive() {
     let mut s = engine(2, false);
     let a = add(&mut s, 1, 64, 4096);
     let b = add(&mut s, 2, 64, 4096);
@@ -2495,9 +2633,15 @@ fn ordinary_income_excludes_queued_wall_wait_and_idle_discards_only_positive_cre
     timing.wall_ns = 200 * MS;
     timing.queued = true;
     complete_timed(&mut s, &second, Fence(fence.0 + 1), 0, false, timing);
-    assert!((s.refresh_credit_ns() - 70_000_000.0 * 0.002 / 0.998).abs() < 1e-8);
+    let earned = 70_000_000.0 * 0.002 / 0.998;
+    assert!((s.refresh_credit_ns() - earned).abs() < 1e-8);
     s.idle().unwrap();
+    assert!((s.refresh_credit_ns() - earned).abs() < 1e-8);
+    s.refresh.abort();
     assert_eq!(s.refresh_credit_ns(), 0.0);
+    s.refresh.credit_ns = -5_000_000.0;
+    s.refresh.abort();
+    assert_eq!(s.refresh_credit_ns(), -5_000_000.0);
 }
 
 #[test]
@@ -2541,6 +2685,7 @@ fn refresh_funding_requires_earned_credit_and_accounts_for_repeated_attempts_and
     ready(&mut s, &[h]);
     set_cost(&mut s, GraphKind::Decode, 1, 1, 10 * MS);
     set_cost(&mut s, GraphKind::Decode, 2, 1, 100 * MS);
+    s.refresh.credit_ns = 0.0;
     s.idle().unwrap();
     s.advance_to(s.now_ns + s.policy.estimate_ttl_ns).unwrap();
     let ordinary = |s: &mut RequestScheduler, duration| {
@@ -2549,12 +2694,13 @@ fn refresh_funding_requires_earned_credit_and_accounts_for_repeated_attempts_and
         assert_eq!((plan.kind, plan.batch_capacity), (GraphKind::Decode, 1));
     };
     ordinary(&mut s, 10 * MS);
-    assert!(s.refresh_credit_ns() > 0.0);
+    let retained = s.refresh_credit_ns();
+    assert!(retained > 0.0);
     s.idle().unwrap();
-    assert_eq!(s.refresh_credit_ns(), 0.0);
+    assert_eq!(s.refresh_credit_ns(), retained);
 
     let mut ordinary_ns = 10 * MS;
-    for _ in 0..249 {
+    for _ in 0..248 {
         ordinary(&mut s, 10 * MS);
         ordinary_ns += 10 * MS;
     }
@@ -2601,7 +2747,7 @@ fn refresh_funding_requires_earned_credit_and_accounts_for_repeated_attempts_and
     assert!(!s.refresh.active());
     assert!(refresh_ns as f64 <= ordinary_ns as f64 * 0.002 / 0.998 + (20 * MS) as f64);
     assert!((s.refresh_credit_ns()
-        - ((ordinary_ns - 10 * MS) as f64 * 0.002 / 0.998 - refresh_ns as f64)).abs() < 1e-6);
+        - (ordinary_ns as f64 * 0.002 / 0.998 - refresh_ns as f64)).abs() < 1e-6);
     s.idle().unwrap();
     assert_eq!(s.refresh_credit_ns(), -15_000_000.0);
 }
@@ -3536,7 +3682,7 @@ fn acceptance_probe_charges_one_round_preserves_timing_credit_and_carries_debt()
     assert_eq!(state.acceptance_credit_ns, -5.0 * MS as f64);
     assert_eq!(state.credit_ns, timing_credit);
     assert!(!state.active());
-    state.idle();
+    state.abort();
     assert_eq!(state.acceptance_credit_ns, -5.0 * MS as f64);
     assert_eq!(state.credit_ns, 0.0);
 }
@@ -3549,7 +3695,7 @@ fn joined_round_engine(allocation: crate::execution::PrefixAllocation) -> Reques
         confidence_width: if allocation == crate::execution::PrefixAllocation::Gpu { 7 } else { 0 },
         name: "speculative-b2-d7-w8-p5".into(),
         kind: GraphKind::Speculative, sampling_mode: SamplingMode::General,
-        draft_tokens: 7, handle: 1, batch_capacity: 2, token_capacity: 8,
+        draft_tokens: 7, draft_source: Some(super::speculation::ProposalSource::Mtp), handle: 1, batch_capacity: 2, token_capacity: 8,
         packed_token_capacity: 5, prefill_capacity: 0, estimated_duration_ns: MS, input_bindings: vec![] };
     graphs.push(graph);
     scheduler.measured_graph_durations(&graphs).unwrap();
@@ -3694,7 +3840,7 @@ fn funded_acceptance_probe_compares_offered_prefixes_across_equal_width_budgets(
     for (packed, duration) in [(4, MS), (7, 13 * MS / 10)] {
         graphs.push(crate::execution::GraphDescriptor { tuned_bindings: vec![], confidence_width: 0,
             name: format!("speculative-b2-d7-w8-p{packed}"), kind: GraphKind::Speculative,
-            sampling_mode: SamplingMode::General, draft_tokens: 7, handle: 1,
+            sampling_mode: SamplingMode::General, draft_tokens: 7, draft_source: Some(super::speculation::ProposalSource::Mtp), handle: 1,
             batch_capacity: 2, token_capacity: 8, packed_token_capacity: packed,
             prefill_capacity: 0, estimated_duration_ns: duration, input_bindings: vec![] });
     }
@@ -3834,7 +3980,7 @@ fn registered_ragged_graphs_preserve_physical_width_above_average_row_budget() {
                 name: format!("speculative-b{batch}-d7-w8-p{packed}"),
                 kind: GraphKind::Speculative, sampling_mode: SamplingMode::General,
                 confidence_width: if allocation == PrefixAllocation::Gpu { 7 } else { 0 },
-                draft_tokens: 7, handle: 1, batch_capacity: batch, token_capacity: 8,
+                draft_tokens: 7, draft_source: Some(super::speculation::ProposalSource::Mtp), handle: 1, batch_capacity: batch, token_capacity: 8,
                 packed_token_capacity: packed, prefill_capacity: 0,
                 estimated_duration_ns: MS, input_bindings: vec![],
             });
@@ -3887,7 +4033,7 @@ fn fixed_host_round_engine(batch: usize, packed: usize) -> RequestScheduler {
     for graph in &mut graphs { graph.estimated_duration_ns = 10 * MS; }
     graphs.push(crate::execution::GraphDescriptor { tuned_bindings: vec![], confidence_width: 0,
         name: format!("speculative-b{batch}-d7-w8-p{packed}"), kind: GraphKind::Speculative,
-        sampling_mode: SamplingMode::General, draft_tokens: 7, handle: 1,
+        sampling_mode: SamplingMode::General, draft_tokens: 7, draft_source: Some(super::speculation::ProposalSource::Mtp), handle: 1,
         batch_capacity: batch, token_capacity: 8, packed_token_capacity: packed,
         prefill_capacity: 0, estimated_duration_ns: MS, input_bindings: vec![] });
     scheduler.measured_graph_durations(&graphs).unwrap();
@@ -3975,6 +4121,7 @@ fn fixed_host_speculative_duration_ignores_unmeasured_same_width_sibling() {
     graphs.push(crate::execution::GraphDescriptor {
         tuned_bindings: vec![],
         confidence_width: 0,
+        draft_source: Some(super::speculation::ProposalSource::Mtp),
         name: "speculative-b4-d7-w8-p5".into(),
         kind: GraphKind::Speculative,
         sampling_mode: SamplingMode::General,
@@ -4016,6 +4163,7 @@ fn continuation_candidate_ignores_unmeasured_full_speculative_sibling() {
     graphs.push(crate::execution::GraphDescriptor {
         tuned_bindings: vec![],
         confidence_width: 0,
+        draft_source: Some(super::speculation::ProposalSource::Mtp),
         name: "speculative-b4-d7-w8-p16".into(),
         kind: GraphKind::Speculative,
         sampling_mode: SamplingMode::General,
@@ -4064,7 +4212,7 @@ fn mixed_tail_planning_cpu_measurement() {
         for &(batch, packed) in &shapes {
             graphs.push(crate::execution::GraphDescriptor { tuned_bindings: vec![], confidence_width: if mode == "adaptive_gpu" { 7 } else { 0 },
                 name: format!("speculative-b{batch}-d7-w8-p{packed}"), kind: GraphKind::Speculative,
-                sampling_mode: SamplingMode::General, draft_tokens: 7, handle: 1,
+                sampling_mode: SamplingMode::General, draft_tokens: 7, draft_source: Some(super::speculation::ProposalSource::Mtp), handle: 1,
                 batch_capacity: batch, token_capacity: 8, packed_token_capacity: packed,
                 prefill_capacity: 0, estimated_duration_ns: MS + packed as u64 * 1_000,
                 input_bindings: vec![] });
@@ -4193,7 +4341,7 @@ fn single_lane_packed_engine(page_tokens: usize) -> RequestScheduler {
     for graph in &mut graphs { graph.estimated_duration_ns = 10 * MS; }
     graphs.push(crate::execution::GraphDescriptor { tuned_bindings: vec![], confidence_width: 7,
         name: "speculative-b1-d7-w8-p3".into(), kind: GraphKind::Speculative,
-        sampling_mode: SamplingMode::General, draft_tokens: 7, handle: 1,
+        sampling_mode: SamplingMode::General, draft_tokens: 7, draft_source: Some(super::speculation::ProposalSource::Mtp), handle: 1,
         batch_capacity: 1, token_capacity: 8, packed_token_capacity: 3,
         prefill_capacity: 0, estimated_duration_ns: MS, input_bindings: vec![] });
     scheduler.measured_graph_durations(&graphs).unwrap();
@@ -4339,7 +4487,7 @@ fn fixed_host_prefixes_preserve_lengths_above_255() {
     scheduler.fixed_speculative_width(Some(257)).unwrap();
     let graphs = vec![crate::execution::GraphDescriptor {
         tuned_bindings: vec![], confidence_width: 0, name: "speculative-b1-d256-w257-p257".into(),
-        kind: GraphKind::Speculative, sampling_mode: SamplingMode::General, draft_tokens: 256,
+        kind: GraphKind::Speculative, sampling_mode: SamplingMode::General, draft_tokens: 256, draft_source: Some(super::speculation::ProposalSource::Mtp),
         handle: 1, batch_capacity: 1, token_capacity: 257, packed_token_capacity: 257,
         prefill_capacity: 0, estimated_duration_ns: MS, input_bindings: vec![],
     }];
@@ -4362,6 +4510,7 @@ fn engine_with_terminal_prefill(terminal_capacities: &[usize]) -> RequestSchedul
         graphs.push(crate::execution::GraphDescriptor {
             tuned_bindings: vec![],
             confidence_width: 0,
+            draft_source: None,
             name: format!("prefill-{capacity}"),
             kind: GraphKind::Prefill,
             sampling_mode: SamplingMode::General,
@@ -4379,6 +4528,7 @@ fn engine_with_terminal_prefill(terminal_capacities: &[usize]) -> RequestSchedul
         graphs.push(crate::execution::GraphDescriptor {
             tuned_bindings: vec![],
             confidence_width: 0,
+            draft_source: None,
             name: format!("terminal-prefill-{capacity}"),
             kind: GraphKind::TerminalPrefill,
             sampling_mode: SamplingMode::General,
@@ -4672,6 +4822,7 @@ fn mixed_graphs_excluded_for_deferred_prefill_and_prompt_logprobs() {
         graphs.push(crate::execution::GraphDescriptor {
             tuned_bindings: vec![],
             confidence_width: 0,
+            draft_source: None,
             name: format!("prefill-{capacity}"),
             kind: GraphKind::Prefill,
             sampling_mode: SamplingMode::General,
@@ -4687,6 +4838,7 @@ fn mixed_graphs_excluded_for_deferred_prefill_and_prompt_logprobs() {
         graphs.push(crate::execution::GraphDescriptor {
             tuned_bindings: vec![],
             confidence_width: 0,
+            draft_source: None,
             name: format!("scored-prefill-{capacity}"),
             kind: GraphKind::ScoredPrefill,
             sampling_mode: SamplingMode::General,
@@ -4704,6 +4856,7 @@ fn mixed_graphs_excluded_for_deferred_prefill_and_prompt_logprobs() {
         graphs.push(crate::execution::GraphDescriptor {
             tuned_bindings: vec![],
             confidence_width: 0,
+            draft_source: None,
             name: format!("terminal-prefill-{capacity}"),
             kind: GraphKind::TerminalPrefill,
             sampling_mode: SamplingMode::General,
@@ -4720,6 +4873,7 @@ fn mixed_graphs_excluded_for_deferred_prefill_and_prompt_logprobs() {
     graphs.push(crate::execution::GraphDescriptor {
         tuned_bindings: vec![],
         confidence_width: 0,
+        draft_source: None,
         name: "mixed-2-1-512".into(),
         kind: GraphKind::Mixed,
         sampling_mode: SamplingMode::General,
@@ -5080,6 +5234,7 @@ fn gpu_allocation_surplus_rescues_packed_speculative_at_alpha_one_and_falls_back
     graphs.push(crate::execution::GraphDescriptor {
         name: "packed-16x8-p48".into(),
         kind: GraphKind::Speculative,
+        draft_source: Some(super::speculation::ProposalSource::Mtp),
         sampling_mode: SamplingMode::General,
         handle: graphs.len() + 1,
         batch_capacity: 16,
@@ -5269,6 +5424,7 @@ fn gpu_allocation_surplus_supports_width_two_depth_one_and_falls_back_conservati
     graphs.push(crate::execution::GraphDescriptor {
         name: "packed-16x2-p24".into(),
         kind: GraphKind::Speculative,
+        draft_source: Some(super::speculation::ProposalSource::Mtp),
         sampling_mode: SamplingMode::General,
         handle: graphs.len() + 1,
         batch_capacity: 16,
@@ -5413,4 +5569,784 @@ fn large_batch_single_low_acceptance_round_does_not_collapse_calibration() {
     let next = scheduler.plan().unwrap();
     assert_eq!((next.batch_capacity, next.token_capacity), (32, 2),
         "single correlated B=32 dip must not trap scheduler in W=1");
+}
+
+const DEEPSEEK_16K_PREFILL_CATALOG: [usize; 11] = [
+    256, 512, 1024, 2048, 4096, 6144, 8192, 10240, 12288, 14336, 16384,
+];
+
+fn realistic_sm120_duration_ns(kind: GraphKind, capacity: usize) -> u64 {
+    match kind {
+        GraphKind::Prefill => 15_000_000 + (capacity as u64 * 230_000_000) / 16_384,
+        GraphKind::TerminalPrefill => 18_000_000 + (capacity as u64 * 230_000_000) / 16_384,
+        GraphKind::ScoredPrefill => 20_000_000 + (capacity as u64 * 230_000_000) / 16_384,
+        GraphKind::Init | GraphKind::Restore => 150_000,
+        GraphKind::Snapshot => 500_000,
+        GraphKind::Decode | GraphKind::Resume => 12_000_000,
+        _ => 1_000_000,
+    }
+}
+
+fn cold_deepseek_16k_engine(with_terminal: bool) -> RequestScheduler {
+    let mut s = RequestScheduler::new(
+        [41; 32],
+        SchedulerLimits {
+            max_active: 1,
+            request_slots: 1,
+            max_sequence_tokens: 131_072,
+            prefill_chunk_size: 16_384,
+            pages: 4096,
+            snapshots: 32,
+        },
+        SchedulerCapabilities {
+            completion_token_capacity: 16,
+            vocabulary: 1024,
+            page_tokens: 64,
+            vision: crate::model::VisionCapabilities::disabled(),
+            draft_pages_per_request: 0,
+            completion_inputs: vec![],
+            speculative_allocations: vec![],
+            state_rows_per_request: None,
+        },
+    )
+    .unwrap();
+    s.prefill_graphs(&DEEPSEEK_16K_PREFILL_CATALOG).unwrap();
+    if with_terminal {
+        s.terminal_prefill_graphs(&DEEPSEEK_16K_PREFILL_CATALOG).unwrap();
+    }
+    let mut graphs = super::tests::duration_graphs(1);
+    graphs.retain(|g| g.kind != GraphKind::Prefill);
+    for &capacity in &DEEPSEEK_16K_PREFILL_CATALOG {
+        graphs.push(crate::execution::GraphDescriptor {
+            tuned_bindings: vec![],
+            confidence_width: 0,
+            draft_source: None,
+            name: format!("prefill{capacity}"),
+            kind: GraphKind::Prefill,
+            sampling_mode: SamplingMode::General,
+            draft_tokens: 0,
+            handle: 100 + capacity,
+            batch_capacity: 1,
+            token_capacity: capacity,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+        });
+        if with_terminal {
+            graphs.push(crate::execution::GraphDescriptor {
+                tuned_bindings: vec![],
+                confidence_width: 0,
+                draft_source: None,
+                name: format!("terminal_prefill{capacity}"),
+                kind: GraphKind::TerminalPrefill,
+                sampling_mode: SamplingMode::General,
+                draft_tokens: 0,
+                handle: 1000 + capacity,
+                batch_capacity: 1,
+                token_capacity: capacity,
+                packed_token_capacity: 0,
+                prefill_capacity: 0,
+                estimated_duration_ns: 0,
+                input_bindings: vec![],
+            });
+        }
+    }
+    s.graph_durations(&graphs).unwrap();
+    s
+}
+
+#[derive(Debug)]
+struct PrefillRunMetrics {
+    launches: usize,
+    prefill_discoveries: usize,
+    total_discoveries: usize,
+    init_origin: PlanOrigin,
+    prefill_ns: u64,
+    sequence: Vec<(GraphKind, usize, usize, PlanOrigin)>,
+}
+
+fn run_cold_request_metrics(
+    s: &mut RequestScheduler,
+    req_id: u32,
+    prompt_tokens: usize,
+) -> PrefillRunMetrics {
+    let handle = add(s, req_id, prompt_tokens, 1);
+    let mut launches = 0usize;
+    let mut prefill_discoveries = 0usize;
+    let mut total_discoveries = 0usize;
+    let mut init_origin = PlanOrigin::Ordinary;
+    let mut prefill_ns = 0u64;
+    let mut sequence = Vec::new();
+    while s.request(handle).is_ok() {
+        let plan = s.plan().expect("request must make progress");
+        let dur = realistic_sm120_duration_ns(plan.kind, plan.token_capacity);
+        if plan.origin == PlanOrigin::Discovery {
+            total_discoveries += 1;
+        }
+        if plan.kind == GraphKind::Init {
+            init_origin = plan.origin;
+        }
+        if plan.kind.is_prefill() {
+            launches += 1;
+            if plan.origin == PlanOrigin::Discovery {
+                prefill_discoveries += 1;
+            }
+            prefill_ns += dur;
+            sequence.push((plan.kind, plan.token_capacity, plan.lanes[0].tokens, plan.origin));
+        }
+        let fence = Fence(s.submitted.0 + 1);
+        s.commit(&plan, fence).unwrap();
+        s.advance_to(s.now_ns + dur).unwrap();
+        complete_timed(s, &plan, fence, 0, true, gpu_time(dur));
+    }
+    PrefillRunMetrics {
+        launches,
+        prefill_discoveries,
+        total_discoveries,
+        init_origin,
+        prefill_ns,
+        sequence,
+    }
+}
+
+#[test]
+fn cold_deepseek_16k_prefill_uses_natural_fit_discovery() {
+    let cases: [(&str, usize, usize, usize, usize); 6] = [
+        // (label, prompt_tokens, expected_launches, expected_req1_prefill_disc, expected_tail_cap)
+        ("8K", 8_192, 1, 1, 8_192),
+        ("16K", 16_384, 1, 1, 16_384),
+        ("32K", 32_768, 2, 2, 16_384),
+        ("64K", 65_536, 4, 2, 16_384),
+        ("124K", 126_976, 8, 2, 12_288),
+        ("124000", 124_000, 8, 2, 10_240),
+    ];
+    for (label, prompt, expected_launches, expected_req1_disc, expected_tail_cap) in cases {
+        let mut s = cold_deepseek_16k_engine(true);
+        for req in 1..=3u32 {
+            let m = run_cold_request_metrics(&mut s, req, prompt);
+            let ms = m.prefill_ns as f64 / 1e6;
+            let tok_s = prompt as f64 / (ms / 1e3);
+            let seq: Vec<String> = m
+                .sequence
+                .iter()
+                .map(|(k, c, t, o)| {
+                    let tag = match k {
+                        GraphKind::TerminalPrefill => "T",
+                        _ => "P",
+                    };
+                    let d = if *o == PlanOrigin::Discovery { "*" } else { "" };
+                    format!("{tag}{c}({t}){d}")
+                })
+                .collect();
+            println!(
+                "AB prompt={label}({prompt}) req={req} launches={} prefill_disc={} total_disc={} init={:?} ms={ms:.2} tok_s={tok_s:.0} seq=[{}]",
+                m.launches,
+                m.prefill_discoveries,
+                m.total_discoveries,
+                m.init_origin,
+                seq.join(",")
+            );
+            assert_eq!(m.launches, expected_launches, "{label} req={req} launches");
+            assert_eq!(
+                m.prefill_discoveries,
+                if req == 1 { expected_req1_disc } else { 0 },
+                "{label} req={req} prefill discoveries"
+            );
+            assert_eq!(
+                m.init_origin,
+                if req == 1 { PlanOrigin::Discovery } else { PlanOrigin::Ordinary },
+                "{label} req={req} init origin"
+            );
+            for &(kind, cap, _, _) in &m.sequence[..m.sequence.len() - 1] {
+                assert_eq!((kind, cap), (GraphKind::Prefill, 16_384), "{label} req={req} full chunk");
+            }
+            let &(last_kind, last_cap, _, _) = m.sequence.last().unwrap();
+            assert_eq!(
+                (last_kind, last_cap),
+                (GraphKind::TerminalPrefill, expected_tail_cap),
+                "{label} req={req} terminal chunk"
+            );
+        }
+    }
+
+    // Without TerminalPrefill catalog, a cold 124K prompt also runs 7x Prefill(16384) + Prefill(12288).
+    let mut no_term = cold_deepseek_16k_engine(false);
+    let r1 = run_cold_request_metrics(&mut no_term, 1, 126_976);
+    assert_eq!((r1.launches, r1.prefill_discoveries), (8, 2));
+    assert_eq!(
+        r1.sequence.iter().map(|&(_, cap, _, _)| cap).collect::<Vec<_>>(),
+        vec![16_384, 16_384, 16_384, 16_384, 16_384, 16_384, 16_384, 12_288]
+    );
+    let r2 = run_cold_request_metrics(&mut no_term, 2, 126_976);
+    assert_eq!((r2.launches, r2.prefill_discoveries, r2.total_discoveries), (8, 0, 0));
+}
+
+#[test]
+fn measured_faster_smaller_prefill_still_beats_larger_natural_fit_by_value_rate() {
+    let mut s = cold_deepseek_16k_engine(false);
+    // Measure Prefill(8192) at 100 ms (81.92 tok/ms), leaving every other prefill unmeasured.
+    set_cost(&mut s, GraphKind::Init, 1, 1, 150_000);
+    set_cost(&mut s, GraphKind::Snapshot, 1, 1, 500_000);
+    set_cost(&mut s, GraphKind::Prefill, 1, 8_192, 100 * MS);
+
+    let handle = add(&mut s, 1, 32_768, 1);
+    let init = measured_step(&mut s, 150_000, 0);
+    assert_eq!(init.kind, GraphKind::Init);
+
+    // Chunk 1 discovers the unmeasured natural-fit Prefill(16384) at 245 ms (66.87 tok/ms).
+    let first = measured_step(&mut s, 245 * MS, 0);
+    assert_eq!(
+        (first.kind, first.token_capacity, first.origin),
+        (GraphKind::Prefill, 16_384, PlanOrigin::Discovery)
+    );
+
+    // Chunks 2 and 3 have 16384 and 8192 remaining: measured Prefill(8192) beats Prefill(16384)
+    // by ordinary ValueRate (81.92 vs 66.87 tok/ms), and unmeasured smaller shapes do not preempt.
+    let second = measured_step(&mut s, 100 * MS, 0);
+    assert_eq!(
+        (second.kind, second.token_capacity, second.origin),
+        (GraphKind::Prefill, 8_192, PlanOrigin::Ordinary)
+    );
+    let third = measured_step(&mut s, 100 * MS, 0);
+    assert_eq!(
+        (third.kind, third.token_capacity, third.origin),
+        (GraphKind::Prefill, 8_192, PlanOrigin::Ordinary)
+    );
+    assert_eq!(s.request(handle).unwrap().consumed_tokens, 32_768);
+}
+
+#[test]
+fn refresh_start_still_calibrates_stale_smaller_prefill_shapes() {
+    let mut s = cold_deepseek_16k_engine(false);
+    set_cost(&mut s, GraphKind::Init, 1, 1, 150_000);
+    set_cost(&mut s, GraphKind::Snapshot, 1, 1, 500_000);
+    set_cost(&mut s, GraphKind::Prefill, 1, 8_192, 130 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 16_384, 245 * MS);
+
+    // Expire Prefill(8192) while keeping Init, Snapshot, and Prefill(16384) fresh.
+    s.advance_to(s.now_ns + s.policy.estimate_ttl_ns).unwrap();
+    set_cost(&mut s, GraphKind::Init, 1, 1, 150_000);
+    set_cost(&mut s, GraphKind::Snapshot, 1, 1, 500_000);
+    set_cost(&mut s, GraphKind::Prefill, 1, 16_384, 245 * MS);
+
+    let handle = add(&mut s, 1, 32_768, 1);
+    let init = measured_step(&mut s, 150_000, 0);
+    assert_eq!((init.kind, init.origin), (GraphKind::Init, PlanOrigin::Ordinary));
+
+    // With full refresh credit, RefreshStart probes stale Prefill(8192); unmeasured smaller
+    // capacities (256..6144, 10240..14336) never trigger Discovery.
+    s.refresh.credit_ns = refresh::CREDIT_CAP_NS;
+    let probe = measured_step(&mut s, 130 * MS, 0);
+    let key_8k = cost::Key {
+        drafts: 0,
+        kind: GraphKind::Prefill,
+        batch: 1,
+        tokens: 8_192,
+        prefill: 0,
+        packed: 0,
+    };
+    assert_eq!(
+        (probe.kind, probe.token_capacity, probe.origin),
+        (GraphKind::Prefill, 8_192, PlanOrigin::RefreshStart(key_8k))
+    );
+    let next = measured_step(&mut s, 245 * MS, 0);
+    assert_eq!(
+        (next.kind, next.token_capacity, next.origin),
+        (GraphKind::Prefill, 16_384, PlanOrigin::Ordinary)
+    );
+    assert_eq!(s.request(handle).unwrap().consumed_tokens, 24_576);
+}
+
+#[test]
+fn cold_scored_prefill_checkpoint_cuts_and_atomic_spans_use_natural_fit_discovery() {
+    // 1. Cold ScoredPrefill runs 32K in two 16384 chunks without stepping down.
+    let mut scored = cold_deepseek_16k_engine(false);
+    scored.scored_prefill_graphs(&DEEPSEEK_16K_PREFILL_CATALOG).unwrap();
+    let mut graphs = super::tests::duration_graphs(1);
+    graphs.retain(|g| g.kind != GraphKind::Prefill);
+    for &capacity in &DEEPSEEK_16K_PREFILL_CATALOG {
+        for (kind, base) in [(GraphKind::Prefill, 100usize), (GraphKind::ScoredPrefill, 2000)] {
+            graphs.push(crate::execution::GraphDescriptor {
+                tuned_bindings: vec![],
+                confidence_width: 0,
+                draft_source: None,
+                name: format!("{kind:?}-{capacity}"),
+                kind,
+                sampling_mode: SamplingMode::General,
+                draft_tokens: 0,
+                handle: base + capacity,
+                batch_capacity: 1,
+                token_capacity: capacity,
+                packed_token_capacity: 0,
+                prefill_capacity: 0,
+                estimated_duration_ns: 0,
+                input_bindings: vec![],
+            });
+        }
+    }
+    scored.graph_durations(&graphs).unwrap();
+    let h = scored
+        .admit(RequestSpec {
+            prompt: vec![7; 32_768],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 1,
+            grammar_constrained: false,
+            host_stops: false,
+            prompt_logprobs: true,
+            growable_output: false,
+        })
+        .unwrap();
+    assert_eq!(measured_step(&mut scored, 150_000, 0).kind, GraphKind::Init);
+    let c1 = measured_step(&mut scored, 250 * MS, 0);
+    assert_eq!(
+        (c1.kind, c1.token_capacity, c1.lanes[0].tokens, c1.origin),
+        (GraphKind::ScoredPrefill, 16_384, 16_384, PlanOrigin::Discovery)
+    );
+    let c2 = measured_step(&mut scored, 250 * MS, 0);
+    assert_eq!(
+        (c2.kind, c2.token_capacity, c2.lanes[0].tokens, c2.origin),
+        (GraphKind::ScoredPrefill, 16_384, 16_384, PlanOrigin::Ordinary)
+    );
+    assert_eq!(scored.request(h).unwrap().consumed_tokens, 32_768);
+
+    // 2. Cold checkpoint anchor cut discovers tightest fit (1024 for 1000), then tightest fit
+    // for remaining tail (4096 for 3096), without probing 256/512/2048.
+    let mut cut_sched = cold_deepseek_16k_engine(false);
+    let h = cut_sched
+        .admit(RequestSpec {
+            prompt: vec![8; 4_096],
+            message_boundaries: vec![1_000],
+            conditioning: vec![],
+            max_new_tokens: 4,
+            grammar_constrained: false,
+            host_stops: false,
+            prompt_logprobs: false,
+            growable_output: false,
+        })
+        .unwrap();
+    assert_eq!(measured_step(&mut cut_sched, 150_000, 0).kind, GraphKind::Init);
+    let anchor_chunk = measured_step(&mut cut_sched, 30 * MS, 0);
+    assert_eq!(
+        (anchor_chunk.token_capacity, anchor_chunk.lanes[0].tokens, anchor_chunk.origin),
+        (1_024, 1_000, PlanOrigin::Discovery)
+    );
+    assert_eq!(measured_step(&mut cut_sched, 500_000, 0).kind, GraphKind::Snapshot);
+    let tail_chunk = measured_step(&mut cut_sched, 72 * MS, 0);
+    assert_eq!(
+        (tail_chunk.token_capacity, tail_chunk.lanes[0].tokens, tail_chunk.origin),
+        (4_096, 3_096, PlanOrigin::Discovery)
+    );
+    assert_eq!(cut_sched.request(h).unwrap().consumed_tokens, 4_096);
+
+    // 3. Cold atomic prefill span (10000..17000 inside 20000) achieves max single-step work
+    // 10000, so natural-fit discovery picks 10240 first, then 10240 for the remaining 10000.
+    let mut span_sched = cold_deepseek_16k_engine(false);
+    let h = add(&mut span_sched, 9, 20_000, 4);
+    span_sched.set_prefill_spans(h, &[10_000..17_000]).unwrap();
+    assert_eq!(measured_step(&mut span_sched, 150_000, 0).kind, GraphKind::Init);
+    let s1 = measured_step(&mut span_sched, 158 * MS, 0);
+    assert_eq!(
+        (s1.token_capacity, s1.lanes[0].tokens, s1.origin),
+        (10_240, 10_000, PlanOrigin::Discovery)
+    );
+    let s2 = measured_step(&mut span_sched, 158 * MS, 0);
+    assert_eq!(
+        (s2.token_capacity, s2.lanes[0].tokens, s2.origin),
+        (10_240, 10_000, PlanOrigin::Ordinary)
+    );
+    assert_eq!(span_sched.request(h).unwrap().consumed_tokens, 20_000);
+}
+
+fn large_prefill_engine(prefill_capacities: &[usize], terminal_capacities: &[usize]) -> RequestScheduler {
+    let mut s = RequestScheduler::new(
+        [9; 32],
+        SchedulerLimits {
+            max_active: 1,
+            request_slots: 1,
+            max_sequence_tokens: 131_072,
+            prefill_chunk_size: 8192,
+            pages: 4096,
+            snapshots: 64,
+        },
+        SchedulerCapabilities {
+            completion_token_capacity: 16,
+            vocabulary: 1024,
+            page_tokens: 64,
+            vision: crate::model::VisionCapabilities::disabled(),
+            draft_pages_per_request: 0,
+            completion_inputs: vec![],
+            speculative_allocations: vec![],
+            state_rows_per_request: None,
+        },
+    )
+    .unwrap();
+    s.prefill_graphs(prefill_capacities).unwrap();
+    s.terminal_prefill_graphs(terminal_capacities).unwrap();
+    let mut graphs = super::tests::duration_graphs(1);
+    graphs.retain(|g| g.kind != GraphKind::Prefill && g.kind != GraphKind::TerminalPrefill);
+    for g in &mut graphs {
+        g.estimated_duration_ns = MS;
+    }
+    for &capacity in prefill_capacities {
+        graphs.push(crate::execution::GraphDescriptor {
+            tuned_bindings: vec![],
+            confidence_width: 0,
+            draft_source: None,
+            name: format!("prefill-{capacity}"),
+            kind: GraphKind::Prefill,
+            sampling_mode: SamplingMode::General,
+            draft_tokens: 0,
+            handle: 100 + capacity,
+            batch_capacity: 1,
+            token_capacity: capacity,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            estimated_duration_ns: 10 * MS,
+            input_bindings: vec![],
+        });
+    }
+    for &capacity in terminal_capacities {
+        graphs.push(crate::execution::GraphDescriptor {
+            tuned_bindings: vec![],
+            confidence_width: 0,
+            draft_source: None,
+            name: format!("terminal-prefill-{capacity}"),
+            kind: GraphKind::TerminalPrefill,
+            sampling_mode: SamplingMode::General,
+            draft_tokens: 0,
+            handle: 1000 + capacity,
+            batch_capacity: 1,
+            token_capacity: capacity,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            estimated_duration_ns: 12 * MS,
+            input_bindings: vec![],
+        });
+    }
+    s.measured_graph_durations(&graphs).unwrap();
+    s
+}
+
+#[test]
+fn power_cap_restore_recovers_largest_prefill_chunk_across_idle_requests() {
+    let prefill_caps = [256, 512, 1024, 2048, 3072, 4096, 5120, 6144, 7168, 8192];
+    let terminal_caps = [128, 256, 512, 1024, 2048, 3072, 4096, 5120, 6144, 7168, 8192];
+    let mut s = large_prefill_engine(&prefill_caps, &terminal_caps);
+    let key = |kind, cap| cost::Key { drafts: 0, kind, batch: 1, tokens: cap, prefill: 0, packed: 0 };
+    let fast_prefill_ns = |cap: usize| -> u64 {
+        match cap {
+            256 => 12 * MS,
+            512 => 19 * MS,
+            1024 => 32 * MS,
+            2048 => 53 * MS,
+            3072 => 71 * MS,
+            4096 => 88 * MS,
+            5120 => 104 * MS,
+            6144 => 119 * MS,
+            7168 => 132 * MS,
+            8192 => 145 * MS,
+            _ => unreachable!(),
+        }
+    };
+    let fast_terminal_ns = |cap: usize| -> u64 {
+        match cap {
+            128 => 14 * MS,
+            _ => fast_prefill_ns(cap) + 27 * MS,
+        }
+    };
+    // Cold-boot 600 W catalog measurements.
+    s.advance_to(1_000 * MS).unwrap();
+    for &cap in &prefill_caps {
+        set_cost(&mut s, GraphKind::Prefill, 1, cap, fast_prefill_ns(cap));
+    }
+    for &cap in &terminal_caps {
+        set_cost(&mut s, GraphKind::TerminalPrefill, 1, cap, fast_terminal_ns(cap));
+    }
+    // 300 W power cap degrades larger Prefill shapes (2048..=8192).
+    let ttl = s.policy.estimate_ttl_ns;
+    s.advance_to(s.now_ns + ttl + 1_000 * MS).unwrap();
+    for &cap in &[2048, 3072, 4096, 5120, 6144, 7168, 8192] {
+        set_cost(&mut s, GraphKind::Prefill, 1, cap, fast_prefill_ns(cap) * 7 / 4);
+    }
+    // 375 W power cap refreshes only Prefill(8192) to 217 ms (37.8 tok/ms), leaving it with
+    // the newest stale timestamp among all Prefill shapes.
+    s.advance_to(s.now_ns + 10_000 * MS).unwrap();
+    set_cost(&mut s, GraphKind::Prefill, 1, 8192, 217 * MS);
+    s.advance_to(s.now_ns + ttl + 1_000 * MS).unwrap();
+
+    // An 8K prompt resolves to TerminalPrefill(8192) and leaves Prefill(8192) stale.
+    let short = add(&mut s, 1, 8192, 1);
+    let mut saw_terminal_8192 = false;
+    while s.request(short).is_ok() {
+        let plan = s.plan().unwrap();
+        if plan.kind == GraphKind::TerminalPrefill && plan.token_capacity == 8192 {
+            saw_terminal_8192 = true;
+        }
+        let duration = match plan.kind {
+            GraphKind::Prefill => fast_prefill_ns(plan.token_capacity),
+            GraphKind::TerminalPrefill => fast_terminal_ns(plan.token_capacity),
+            _ => MS,
+        };
+        let fence = Fence(s.submitted.0 + 1);
+        s.commit(&plan, fence).unwrap();
+        s.advance_to(s.now_ns + duration).unwrap();
+        complete_timed(&mut s, &plan, fence, 0, true, gpu_time(duration));
+    }
+    assert!(saw_terminal_8192);
+    assert!(!s.costs.is_fresh(key(GraphKind::Prefill, 8192)));
+    s.idle().unwrap();
+
+    // Restoring 600 W updates Prefill(6144) to 119 ms (51.7 tok/ms > 37.8 tok/ms),
+    // making Prefill(6144) the fresh Ordinary winner while Prefill(8192) remains stale.
+    set_cost(&mut s, GraphKind::Prefill, 1, 6144, fast_prefill_ns(6144));
+    s.refresh.credit_ns = 0.0;
+    s.idle().unwrap();
+
+    // Serve sequential 64,000-token prompts (< 2,495 ms each) separated by idle gaps.
+    // Request 2 earns ~2.58 ms (retained across idle); Request 3 reaches the 5.0 ms cap on its
+    // terminal chunk (retained across idle); Request 4's first prefill chunk fires Probe #1 on
+    // Prefill(8192) rather than an older smaller shape such as Prefill(256).
+    let mut ordinary_ns = 0u64;
+    let mut refresh_ns = 0u64;
+    let mut last_refresh_ns = 0u64;
+    let mut first_refresh: Option<cost::Key> = None;
+    let mut ordinary_8192_after_recovery = 0usize;
+
+    for req_id in 2u32..=5 {
+        let handle = add(&mut s, req_id, 64_000, 1);
+        while s.request(handle).is_ok() {
+            let plan = s.plan().unwrap();
+            let duration = match plan.kind {
+                GraphKind::Prefill => fast_prefill_ns(plan.token_capacity),
+                GraphKind::TerminalPrefill => fast_terminal_ns(plan.token_capacity),
+                _ => MS,
+            };
+            match plan.origin {
+                PlanOrigin::Ordinary => {
+                    ordinary_ns += duration;
+                    if first_refresh.is_some()
+                        && plan.kind == GraphKind::Prefill
+                        && plan.token_capacity == 8192
+                    {
+                        ordinary_8192_after_recovery += 1;
+                    }
+                }
+                PlanOrigin::RefreshStart(target) => {
+                    if first_refresh.is_none() {
+                        first_refresh = Some(target);
+                    }
+                    refresh_ns += duration;
+                    last_refresh_ns = duration;
+                }
+                _ => {}
+            }
+            let fence = Fence(s.submitted.0 + 1);
+            s.commit(&plan, fence).unwrap();
+            s.advance_to(s.now_ns + duration).unwrap();
+            complete_timed(&mut s, &plan, fence, 0, true, gpu_time(duration));
+        }
+        s.idle().unwrap();
+        if req_id == 2 {
+            // Request 2 (< 2.495 s) earned partial positive credit that survives idle.
+            assert!(s.refresh_credit_ns() > 0.0 && s.refresh_credit_ns() < refresh::CREDIT_CAP_NS);
+            assert!(first_refresh.is_none());
+        } else if req_id == 3 {
+            // Request 3 completes at full 5.0 ms credit, retained across idle for Request 4.
+            assert_eq!(s.refresh_credit_ns(), refresh::CREDIT_CAP_NS);
+            assert!(first_refresh.is_none());
+        }
+    }
+
+    assert_eq!(first_refresh, Some(key(GraphKind::Prefill, 8192)));
+    assert!(ordinary_8192_after_recovery >= 12);
+    assert!(refresh_ns as f64 <= ordinary_ns as f64 * 0.002 / 0.998 + last_refresh_ns as f64);
+}
+
+#[test]
+fn timing_refresh_excludes_readiness_wait_from_episode_debt() {
+    use crate::execution::ReadinessIntervals;
+    let timestamps = [1_000u64, 1_000 + 255 * MS, 1_000 + 255 * MS + 100]
+        .into_iter()
+        .flat_map(u64::to_ne_bytes)
+        .collect::<Vec<_>>();
+    let readiness = ReadinessIntervals::decode(&timestamps).unwrap();
+    assert_eq!(readiness.wait_ns(), 255 * MS);
+    let mut timing = gpu_time(400 * MS);
+    timing.wall_ns = 400 * MS;
+    timing.readiness = Some(readiness);
+
+    // Ordinary income uses compute duration (145 ms) for timing credit and physical (400 ms) for acceptance.
+    let mut state = refresh::RefreshState::default();
+    state.complete(PlanOrigin::Ordinary, timing);
+    assert!((state.credit_ns - (145 * MS) as f64 * 0.002 / 0.998).abs() < 1e-6);
+    assert!((state.acceptance_credit_ns - (400 * MS) as f64 * 0.01 / 0.99).abs() < 1e-6);
+
+    // Ordinary completion with wait_ns >= gpu_ns earns 0 timing credit (sample discarded by ActionCosts)
+    // while acceptance credit still earns from physical duration.
+    let mut dominated_state = refresh::RefreshState::default();
+    let mut dominated_timing = gpu_time(200 * MS);
+    dominated_timing.wall_ns = 260 * MS;
+    dominated_timing.readiness = Some(readiness);
+    dominated_state.complete(PlanOrigin::Ordinary, dominated_timing);
+    assert_eq!(dominated_state.credit_ns, 0.0);
+    assert!((dominated_state.acceptance_credit_ns - (260 * MS) as f64 * 0.01 / 0.99).abs() < 1e-6);
+
+    // Ordinary completion with absent GPU timing earns 0 on both ledgers.
+    let absent_timing = ExecutionTiming { readiness: Some(readiness), wall_ns: 100 * MS, ..Default::default() };
+    let mut absent_state = refresh::RefreshState::default();
+    absent_state.complete(PlanOrigin::Ordinary, absent_timing);
+    assert_eq!(absent_state.credit_ns, 0.0);
+    assert_eq!(absent_state.acceptance_credit_ns, 0.0);
+
+    // AcceptanceStart charges raw physical time (400 ms), including readiness wait, and wall_ns when GPU timing is absent.
+    let mut acc_state = refresh::RefreshState::default();
+    acc_state.acceptance_credit_ns = refresh::CREDIT_CAP_NS;
+    let dummy_step = ScheduledStep {
+        draft_tokens: 7,
+        kind: GraphKind::Speculative,
+        batch_capacity: 1,
+        token_capacity: 8,
+        packed_token_capacity: 8,
+        mixed: None,
+        requires_feedback: true,
+        lanes: vec![ScheduledLane {
+            request: RequestHandle { slot: 0, generation: 1 },
+            start_position: 65,
+            tokens: 8,
+        }],
+    };
+    acc_state.commit(PlanOrigin::AcceptanceStart, Fence(1), &dummy_step);
+    acc_state.complete(PlanOrigin::AcceptanceStart, timing);
+    assert_eq!(acc_state.acceptance_credit_ns, -395.0 * MS as f64);
+
+    let mut acc_absent_state = refresh::RefreshState::default();
+    acc_absent_state.acceptance_credit_ns = refresh::CREDIT_CAP_NS;
+    acc_absent_state.commit(PlanOrigin::AcceptanceStart, Fence(2), &dummy_step);
+    acc_absent_state.complete(PlanOrigin::AcceptanceStart, absent_timing);
+    assert_eq!(acc_absent_state.acceptance_credit_ns, -95.0 * MS as f64);
+
+    // RefreshStart excludes measured readiness wait: ActionCosts records 145 ms and debt is -140 ms.
+    let mut s = engine(1, false);
+    let h = add(&mut s, 1, 512, 4);
+    ready(&mut s, &[h]);
+    s.advance_to(s.now_ns + s.policy.estimate_ttl_ns).unwrap();
+    let mut plan = s.phase_plan(GraphKind::Decode, Some(h));
+    let key = cost::Key::from_step(&plan);
+    plan.origin = PlanOrigin::RefreshStart(key);
+    s.refresh.credit_ns = refresh::CREDIT_CAP_NS;
+    let fence = Fence(s.submitted.0 + 1);
+    s.commit(&plan, fence).unwrap();
+    s.advance_to(s.now_ns + timing.wall_ns).unwrap();
+    complete_timed(&mut s, &plan, fence, 0, false, timing);
+    assert_eq!(s.costs.duration_key(key), Some(145 * MS));
+    assert_eq!(s.refresh_credit_ns(), -140.0 * MS as f64);
+}
+
+#[test]
+fn readiness_wait_exceeding_gpu_duration_does_not_cause_zero_charge_refresh_loop() {
+    use crate::execution::ReadinessIntervals;
+    let timestamps = [1_000u64, 1_000 + 120 * MS, 1_000 + 120 * MS + 100]
+        .into_iter()
+        .flat_map(u64::to_ne_bytes)
+        .collect::<Vec<_>>();
+    let readiness = ReadinessIntervals::decode(&timestamps).unwrap();
+    assert_eq!(readiness.wait_ns(), 120 * MS);
+
+    for wall_ns in [0u64, 130 * MS] {
+        let mut s = engine(2, false);
+        let h = add(&mut s, 1, 64, 4096);
+        ready(&mut s, &[h]);
+        set_cost(&mut s, GraphKind::Decode, 1, 1, 10 * MS);
+        set_cost(&mut s, GraphKind::Decode, 2, 1, 100 * MS);
+        s.advance_to(s.now_ns + s.policy.estimate_ttl_ns).unwrap();
+        set_cost(&mut s, GraphKind::Decode, 1, 1, 10 * MS);
+        s.refresh.credit_ns = refresh::CREDIT_CAP_NS;
+
+        let probe = s.plan().unwrap();
+        let target = cost::Key::from_step(&probe);
+        assert_eq!(probe.origin, PlanOrigin::RefreshStart(target));
+        assert_eq!(probe.batch_capacity, 2);
+        let before = s.costs.observation(target);
+
+        let fence = Fence(s.submitted.0 + 1);
+        s.commit(&probe, fence).unwrap();
+        // gpu_ns (100 ms) <= readiness.wait_ns (120 ms): ActionCosts::observe discards the 0-ns
+        // sample so the entry stays stale, while RefreshState must charge unexcluded physical time
+        // so credit drops below CREDIT_CAP_NS and the next plan returns Ordinary (no free loop).
+        let mut timing = gpu_time(100 * MS);
+        timing.wall_ns = wall_ns;
+        timing.readiness = Some(readiness);
+        s.advance_to(s.now_ns + (100 * MS).max(wall_ns)).unwrap();
+        complete_timed(&mut s, &probe, fence, 0, false, timing);
+
+        assert_eq!(s.costs.observation(target), before, "0-ns compute sample must leave entry stale");
+        let expected_charge = (100 * MS).max(wall_ns) as f64;
+        assert_eq!(s.refresh_credit_ns(), refresh::CREDIT_CAP_NS - expected_charge);
+        assert!(s.refresh_credit_ns() < 0.0);
+        assert_eq!(s.plan().unwrap().origin, PlanOrigin::Ordinary);
+    }
+}
+
+#[test]
+fn attempted_stale_shapes_rotate_without_starvation_when_timing_is_invalid() {
+    let caps = [5120, 6144, 7168, 8192];
+    let mut s = large_prefill_engine(&caps, &caps);
+    let key = |cap| cost::Key {
+        drafts: 0,
+        kind: GraphKind::Prefill,
+        batch: 1,
+        tokens: cap,
+        prefill: 0,
+        packed: 0,
+    };
+    s.advance_to(1_000 * MS).unwrap();
+    for &cap in &caps {
+        set_cost(&mut s, GraphKind::Prefill, 1, cap, 250 * MS);
+        set_cost(&mut s, GraphKind::TerminalPrefill, 1, cap, 300 * MS);
+    }
+    s.advance_to(s.now_ns + s.policy.estimate_ttl_ns + 1_000 * MS).unwrap();
+    // Prefill(6144) is fresh and wins Ordinary; 5120, 7168, 8192 are stale in Tier 0.
+    set_cost(&mut s, GraphKind::Prefill, 1, 6144, 119 * MS);
+    let h = add(&mut s, 1, 65_536, 1);
+    // Complete Init so the request is eligible for Prefill.
+    let init = s.plan().unwrap();
+    assert_eq!(init.kind, GraphKind::Init);
+    let init_fence = Fence(s.submitted.0 + 1);
+    s.commit(&init, init_fence).unwrap();
+    s.advance_to(s.now_ns + MS).unwrap();
+    complete_timed(&mut s, &init, init_fence, 0, false, gpu_time(MS));
+    assert_eq!(s.request(h).unwrap().phase, RequestPhase::Prefill);
+
+    let invalid_probe = |s: &mut RequestScheduler, expected_cap: usize| -> u64 {
+        s.refresh.credit_ns = refresh::CREDIT_CAP_NS;
+        let plan = s.plan().unwrap();
+        let target = key(expected_cap);
+        assert_eq!(plan.origin, PlanOrigin::RefreshStart(target));
+        let commit_ns = s.now_ns;
+        let fence = Fence(s.submitted.0 + 1);
+        s.commit(&plan, fence).unwrap();
+        s.advance_to(s.now_ns + 10 * MS).unwrap();
+        // Missing GPU timing leaves the entry stale while advancing last_attempt_ns.
+        complete_timed(
+            s,
+            &plan,
+            fence,
+            0,
+            false,
+            ExecutionTiming { wall_ns: 10 * MS, queued: false, ..Default::default() },
+        );
+        assert!(!s.costs.is_fresh(target));
+        assert_eq!(s.costs.refresh_order(target), (true, commit_ns));
+        commit_ns
+    };
+
+    // Tier 0 drains largest-expected-value first: 8192 -> 7168 -> 5120.
+    let t1 = invalid_probe(&mut s, 8192);
+    let t2 = invalid_probe(&mut s, 7168);
+    let t3 = invalid_probe(&mut s, 5120);
+    assert!(t1 < t2 && t2 < t3);
+    // Once all feasible stale shapes are in Tier 1, oldest-attempt rotates back to 8192.
+    invalid_probe(&mut s, 8192);
 }

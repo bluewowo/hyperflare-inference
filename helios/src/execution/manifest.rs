@@ -22,7 +22,29 @@ pub const MAX_LOGPROB_TOKEN_IDS: usize = 128;
 pub const LOGPROB_PAIR_FIELDS: usize = 2;
 pub const LOGPROB_FIELDS: usize = LOGPROB_PAIR_FIELDS * (1 + MAX_LOGPROB_TOKEN_IDS);
 pub const PROMPT_FIELDS: usize = 3 + 2 * MAX_TOP_LOGPROBS;
-pub const BATCH_CAPACITIES: [usize; 7] = [1, 2, 4, 8, 16, 32, 64];
+/// Power-of-two batch capacities required in every compatible runtime core.
+pub const REQUIRED_BATCH_CAPACITIES: [usize; 7] = [1, 2, 4, 8, 16, 32, 64];
+/// All supported request batch capacities, including intermediate buckets (6, 12, 24)
+/// that cut slot padding at non-power-of-two concurrencies without increasing max scratch.
+pub const BATCH_CAPACITIES: [usize; 10] = [1, 2, 4, 6, 8, 12, 16, 24, 32, 64];
+
+/// Dense index of a supported batch capacity within [`BATCH_CAPACITIES`].
+#[inline]
+pub const fn batch_capacity_index(batch: usize) -> Option<usize> {
+    match batch {
+        1 => Some(0),
+        2 => Some(1),
+        4 => Some(2),
+        6 => Some(3),
+        8 => Some(4),
+        12 => Some(5),
+        16 => Some(6),
+        24 => Some(7),
+        32 => Some(8),
+        64 => Some(9),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Dtype {
@@ -188,6 +210,8 @@ pub struct GraphDescriptor {
     pub confidence_width: usize,
     /// Proposal depth of a complete speculative round.
     pub draft_tokens: usize,
+    /// Proposal source declared by the graph (`Mtp` or `Copy` for speculative graphs).
+    pub draft_source: Option<crate::scheduler::speculation::ProposalSource>,
     pub name: String,
     pub kind: GraphKind,
     pub sampling_mode: SamplingMode,
@@ -839,10 +863,13 @@ impl ExecutionManifest {
                 if graph.packed_token_capacity < graph.batch_capacity
                     || graph.packed_token_capacity > graph.batch_capacity.saturating_mul(graph.token_capacity)
                     || graph.draft_tokens > self.completion_token_capacity - 1
-                    || (graph.token_capacity == 1 && graph.draft_tokens != 0) {
+                    || (graph.token_capacity == 1 && graph.draft_tokens != 0)
+                    || (graph.draft_source == Some(crate::scheduler::speculation::ProposalSource::Copy)
+                        && graph.confidence_width != 0) {
                     return Err("speculative B/D/W/P geometry is invalid".into());
                 }
-            } else if graph.packed_token_capacity != 0 || graph.draft_tokens != 0 {
+            } else if graph.packed_token_capacity != 0 || graph.draft_tokens != 0
+                || (graph.kind != GraphKind::Mixed && graph.draft_source.is_some()) {
                 return Err("draft depth and target rows require a speculative operation".into());
             }
             if graph.confidence_width > 0 {

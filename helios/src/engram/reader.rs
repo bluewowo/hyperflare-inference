@@ -31,7 +31,9 @@ const DEPTH: usize = 128;
 const LOAD_CHUNK: usize = 4 << 20;
 const LOAD_READERS: usize = 4;
 const PARALLEL_GATHER_MIN_ROWS: usize = 2048;
+const PARALLEL_GATHER_MIN_BYTES: usize = 512 << 10;
 const MAX_GATHER_THREADS: usize = 16;
+const MAX_GATHER_THREADS_HIGH_TP: usize = 4;
 const PREFETCH_DISTANCE: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,7 +70,9 @@ struct Read {
     fragments: std::ops::Range<usize>,
 }
 
+#[cfg(windows)]
 struct Aligned(usize, usize);
+#[cfg(windows)]
 impl Aligned {
     fn new(nbytes: usize) -> Result<Self> {
         Ok(Self(
@@ -78,6 +82,36 @@ impl Aligned {
     }
     fn at(&self, slot: usize) -> *mut u8 {
         (self.0 + slot * CHUNK) as *mut u8
+    }
+}
+
+/// Pre-faulted, huge-page-advised direct-I/O staging mapping for Unix `io_uring` lanes.
+#[cfg(unix)]
+struct MappedRegion {
+    address: usize,
+    nbytes: usize,
+}
+
+#[cfg(unix)]
+impl MappedRegion {
+    fn new(nbytes: usize) -> Result<Self> {
+        Ok(Self {
+            address: crate::os::map_host(nbytes)
+                .map_err(|e| format!("Engram allocation: {e}"))?,
+            nbytes,
+        })
+    }
+    fn at(&self, slot: usize) -> *mut u8 {
+        (self.address + slot * CHUNK) as *mut u8
+    }
+}
+
+#[cfg(unix)]
+impl Drop for MappedRegion {
+    fn drop(&mut self) {
+        // SAFETY: `address` and `nbytes` came from `map_host`, and `UnixLane`
+        // drops its `IoUring` before releasing this registered staging mapping.
+        unsafe { crate::os::unmap_host(self.address, self.nbytes) };
     }
 }
 
@@ -168,8 +202,17 @@ fn seal_resident(file: &File) -> Result<()> {
 }
 
 impl Resident {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn load(file: &File, plane: Plane) -> Result<Self> {
-        Self::initialize(plane, |address, extent, required| {
+        Self::load_on_node(file, plane, None)
+    }
+
+    pub(super) fn load_on_node(
+        file: &File,
+        plane: Plane,
+        numa_node: Option<u32>,
+    ) -> Result<Self> {
+        Self::initialize_on_node(plane, numa_node, |address, extent, required| {
             let skip = (plane.offset % BLOCK as u64) as usize;
             let offset = plane.offset - skip as u64;
             std::thread::scope(|scope| -> Result<()> {
@@ -179,6 +222,7 @@ impl Resident {
                         std::thread::Builder::new()
                             .name(format!("flare-table-loader-{reader}"))
                             .spawn_scoped(scope, move || -> Result<()> {
+                                crate::numa::pin_current_thread(numa_node, "flare-table-loader");
                                 for begin in (reader * LOAD_CHUNK..extent)
                                     .step_by(LOAD_READERS * LOAD_CHUNK)
                                 {
@@ -216,7 +260,7 @@ impl Resident {
         if plane.offset != 0 {
             return Err("assembled embedding planes must start at offset zero".into());
         }
-        Self::initialize(plane, |address, _, _| {
+        Self::initialize_on_node(plane, None, |address, _, _| {
             let mut destination = 0usize;
             for (file, offset, nbytes) in segments {
                 let end = destination
@@ -253,8 +297,9 @@ impl Resident {
         })
     }
 
-    fn initialize(
+    fn initialize_on_node(
         plane: Plane,
+        numa_node: Option<u32>,
         fill: impl FnOnce(usize, usize, usize) -> Result<()>,
     ) -> Result<Self> {
         let skip = (plane.offset % BLOCK as u64) as usize;
@@ -288,6 +333,10 @@ impl Resident {
         let storage = ResidentMapping::new(&backing, extent, true)?;
         #[cfg(unix)]
         let address = storage.address;
+        #[cfg(unix)]
+        crate::numa::bind_memory_preferred(address, extent, numa_node);
+        #[cfg(windows)]
+        let _ = numa_node;
         #[cfg(windows)]
         let storage = Aligned::new(extent)?;
         #[cfg(windows)]
@@ -348,18 +397,38 @@ impl Resident {
         unsafe { std::slice::from_raw_parts((address + self.skip) as *const u8, self.nbytes) }
     }
 }
+#[cfg(windows)]
 impl Drop for Aligned {
     fn drop(&mut self) {
         unsafe { crate::os::free_aligned(self.0, self.1) };
     }
 }
 
+/// Build a per-lane `io_uring` with cooperative completion task work when the
+/// kernel supports it, falling back to plain defaults on older kernels.
+///
+/// `IORING_SETUP_SINGLE_ISSUER` and `IORING_SETUP_DEFER_TASKRUN` are omitted
+/// because multi-worker gathers drive helper lanes from fresh scoped threads,
+/// which would fail with `EEXIST` once a ring is bound to its first submitter.
+#[cfg(unix)]
+fn open_ring(entries: u32) -> std::io::Result<IoUring> {
+    IoUring::builder()
+        .setup_coop_taskrun()
+        .setup_taskrun_flag()
+        .build(entries)
+        .or_else(|_| IoUring::builder().setup_coop_taskrun().build(entries))
+        .or_else(|_| IoUring::new(entries))
+}
+
 #[cfg(unix)]
 struct UnixLane {
-    // Drop the ring before releasing the registered staging allocation.
+    // Drop the ring before releasing the registered staging mapping.
     ring: IoUring,
-    staging: Aligned,
+    staging: MappedRegion,
     depth: usize,
+    fixed_files: bool,
+    free_slots: Vec<u16>,
+    slot_read: Vec<usize>,
 }
 
 #[cfg(unix)]
@@ -389,21 +458,31 @@ impl UnixOutput {
 
 #[cfg(unix)]
 impl UnixLane {
-    fn new(depth: usize) -> Result<Self> {
-        let staging = Aligned::new(depth * CHUNK)?;
-        let ring = IoUring::new(depth as u32).map_err(|e| format!("Engram io_uring: {e}"))?;
+    fn new(depth: usize, files: &[Arc<File>]) -> Result<Self> {
+        let staging = MappedRegion::new(depth * CHUNK)?;
+        let ring = open_ring(depth as u32).map_err(|e| format!("Engram io_uring: {e}"))?;
         let buffers: Vec<_> = (0..depth)
             .map(|i| libc::iovec {
                 iov_base: staging.at(i).cast(),
                 iov_len: CHUNK,
             })
             .collect();
+        // SAFETY: Each descriptor addresses `CHUNK` bytes inside `staging`, which
+        // is declared after `ring` so the kernel releases registered buffers first.
         unsafe { ring.submitter().register_buffers(&buffers) }
             .map_err(|e| format!("register Engram staging: {e}"))?;
+        let raw_fds: Vec<_> = files.iter().map(|file| file.as_raw_fd()).collect();
+        let fixed_files = !raw_fds.is_empty()
+            && u32::try_from(raw_fds.len()).is_ok()
+            && ring.submitter().register_files(&raw_fds).is_ok();
+        debug_assert!(depth <= u16::MAX as usize);
         Ok(Self {
             ring,
             staging,
             depth,
+            fixed_files,
+            free_slots: Vec::with_capacity(depth),
+            slot_read: vec![0; depth],
         })
     }
 
@@ -415,6 +494,9 @@ impl UnixLane {
         output: UnixOutput,
         stats: &Stats,
     ) -> Result<()> {
+        if reads.is_empty() {
+            return Ok(());
+        }
         let mut timing = DiskTimings {
             stats,
             plan: 0,
@@ -422,56 +504,102 @@ impl UnixLane {
             wait: 0,
             complete: 0,
         };
-        for batch in reads.chunks(self.depth) {
-            let begin = Instant::now();
-            for (slot, read) in batch.iter().enumerate() {
-                let entry = opcode::ReadFixed::new(
-                    types::Fd(files[read.file].as_raw_fd()),
-                    self.staging.at(slot),
-                    read.nbytes as u32,
-                    slot as u16,
-                )
-                .offset(read.offset)
-                .build()
-                .user_data(slot as u64);
-                unsafe { self.ring.submission().push(&entry) }
-                    .map_err(|_| "Engram submission queue full")?;
-            }
-            stats
-                .disk_reads
-                .fetch_add(batch.len() as u64, Ordering::Relaxed);
-            stats.disk_bytes.fetch_add(
-                batch.iter().map(|read| read.nbytes as u64).sum(),
-                Ordering::Relaxed,
-            );
-            timing.submit += begin.elapsed().as_nanos() as u64;
-            let mut completed = 0;
-            let mut failure = None;
-            while completed < batch.len() {
-                let begin = Instant::now();
-                let result = self.ring.submit_and_wait(1);
-                timing.wait += begin.elapsed().as_nanos() as u64;
-                match result {
-                    Ok(_) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(error) => return Err(format!("submit Engram reads: {error}").into()),
+        // Refill freed slots across the full gather so the submission queue stays
+        // saturated without draining to zero at chunk boundaries.
+        self.free_slots.clear();
+        self.free_slots.extend((0..self.depth as u16).rev());
+        let wait_target = (self.depth / 4).clamp(1, 16);
+        let mut next_read = 0usize;
+        let mut in_flight = 0usize;
+        let mut queued_reads = 0u64;
+        let mut queued_bytes = 0u64;
+        let mut failure: Option<String> = None;
+
+        while (failure.is_none() && next_read < reads.len()) || in_flight > 0 {
+            let mut now = Instant::now();
+            if failure.is_none() && next_read < reads.len() && !self.free_slots.is_empty() {
+                {
+                    let mut sq = self.ring.submission();
+                    while next_read < reads.len() && !sq.is_full() {
+                        let Some(slot) = self.free_slots.pop() else {
+                            break;
+                        };
+                        let read = &reads[next_read];
+                        let entry = if self.fixed_files {
+                            opcode::ReadFixed::new(
+                                types::Fixed(read.file as u32),
+                                self.staging.at(slot as usize),
+                                read.nbytes as u32,
+                                slot,
+                            )
+                            .offset(read.offset)
+                            .build()
+                            .user_data(slot as u64)
+                        } else {
+                            opcode::ReadFixed::new(
+                                types::Fd(files[read.file].as_raw_fd()),
+                                self.staging.at(slot as usize),
+                                read.nbytes as u32,
+                                slot,
+                            )
+                            .offset(read.offset)
+                            .build()
+                            .user_data(slot as u64)
+                        };
+                        // SAFETY: `slot` came from `free_slots`, so no in-flight read
+                        // references its registered buffer, and `sq` was checked non-full.
+                        if unsafe { sq.push(&entry) }.is_err() {
+                            self.free_slots.push(slot);
+                            failure = Some("Engram submission queue full".to_string());
+                            break;
+                        }
+                        self.slot_read[slot as usize] = next_read;
+                        next_read += 1;
+                        in_flight += 1;
+                        queued_reads += 1;
+                        queued_bytes += read.nbytes as u64;
+                    }
                 }
-                let begin = Instant::now();
-                for entry in self.ring.completion() {
-                    completed += 1;
-                    let slot = entry.user_data() as usize;
-                    let read = &batch[slot];
-                    let count = entry.result();
-                    if count < 0 || (count as usize) < read.required {
-                        failure = Some(format!(
+                let after_submit = Instant::now();
+                timing.submit += after_submit.duration_since(now).as_nanos() as u64;
+                now = after_submit;
+            }
+            if in_flight == 0 {
+                break;
+            }
+            let remaining = reads.len() - next_read;
+            let want = if failure.is_some() || remaining == 0 {
+                1
+            } else {
+                in_flight.min(wait_target).min(remaining)
+            };
+            let result = self.ring.submit_and_wait(want);
+            let after_wait = Instant::now();
+            timing.wait += after_wait.duration_since(now).as_nanos() as u64;
+            match result {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    failure = Some(format!("submit Engram reads: {error}"));
+                    break;
+                }
+            }
+            for entry in self.ring.completion() {
+                in_flight -= 1;
+                let slot = entry.user_data() as usize;
+                let read = &reads[self.slot_read[slot]];
+                let count = entry.result();
+                if count < 0 || (count as usize) < read.required {
+                    failure.get_or_insert_with(|| {
+                        format!(
                             "Engram read at {} returned {count}, requires {} bytes",
                             read.offset, read.required
-                        ));
-                        continue;
-                    }
+                        )
+                    });
+                } else if failure.is_none() {
                     for fragment in &fragments[read.fragments.clone()] {
                         // SAFETY: This lane exclusively owns each fragment; the
-                        // staging slot stays untouched until completion finishes.
+                        // staging slot stays untouched until returned to `free_slots`.
                         unsafe {
                             output.copy(
                                 fragment,
@@ -482,11 +610,14 @@ impl UnixLane {
                         }
                     }
                 }
-                timing.complete += begin.elapsed().as_nanos() as u64;
+                self.free_slots.push(slot as u16);
             }
-            if let Some(error) = failure {
-                return Err(error.into());
-            }
+            timing.complete += after_wait.elapsed().as_nanos() as u64;
+        }
+        stats.disk_reads.fetch_add(queued_reads, Ordering::Relaxed);
+        stats.disk_bytes.fetch_add(queued_bytes, Ordering::Relaxed);
+        if let Some(error) = failure {
+            return Err(error.into());
         }
         Ok(())
     }
@@ -504,6 +635,8 @@ pub(crate) struct DiskReader {
     reads: Vec<Read>,
     resident_scales: Option<Resident>,
     stats: Arc<Stats>,
+    numa_node: Option<u32>,
+    max_gather_threads: usize,
 }
 
 // Accumulate locally so timing does not add atomic operations to each completion.
@@ -530,7 +663,13 @@ impl Drop for DiskTimings<'_> {
 }
 
 impl DiskReader {
-    fn from_files(files: &[Arc<File>], stats: Arc<Stats>, workers: usize) -> Result<Self> {
+    fn from_files(
+        files: &[Arc<File>],
+        stats: Arc<Stats>,
+        workers: usize,
+        numa_node: Option<u32>,
+        max_gather_threads: usize,
+    ) -> Result<Self> {
         if !matches!(workers, 1 | 2 | 4 | 8) {
             return Err("embedding table workers must be 1, 2, 4, or 8".into());
         }
@@ -539,7 +678,7 @@ impl DiskReader {
             let depth = DEPTH / workers;
             let mut lanes = Vec::with_capacity(workers);
             for _ in 0..workers {
-                lanes.push(UnixLane::new(depth)?);
+                lanes.push(UnixLane::new(depth, files)?);
             }
             lanes
         };
@@ -556,6 +695,8 @@ impl DiskReader {
             reads: Vec::new(),
             resident_scales: None,
             stats,
+            numa_node,
+            max_gather_threads: max_gather_threads.max(1),
         })
     }
 
@@ -573,7 +714,14 @@ impl DiskReader {
         for (ordinal, plane) in planes.iter().enumerate() {
             if ordinal == 1 {
                 if let Some(scales) = &self.resident_scales {
-                    gather_resident(scales, plane.row_bytes, ids, &mut output[base..]);
+                    gather_resident(
+                        scales,
+                        plane.row_bytes,
+                        ids,
+                        &mut output[base..],
+                        self.numa_node,
+                        self.max_gather_threads,
+                    );
                     base += ids.len() * plane.row_bytes;
                     continue;
                 }
@@ -638,6 +786,7 @@ impl DiskReader {
                 let files = &self.files;
                 let fragments = &self.fragments;
                 let stats = &self.stats;
+                let numa_node = self.numa_node;
                 std::thread::scope(|scope| {
                     let (local, helpers) = self.lanes.split_first_mut().unwrap();
                     let mut jobs = self.reads.chunks(chunk);
@@ -648,6 +797,7 @@ impl DiskReader {
                             std::thread::Builder::new()
                                 .name(format!("flare-table-io-{}", index + 1))
                                 .spawn_scoped(scope, move || {
+                                    crate::numa::pin_current_thread(numa_node, "flare-table-io");
                                     lane.gather(files, reads, fragments, output, stats)
                                 })
                                 .map_err(|e| format!("start embedding read worker: {e}"))?,
@@ -692,15 +842,35 @@ fn prefetch_read(ptr: *const u8) {
     let _ = ptr;
 }
 
-fn gather_thread_count(work_items: usize) -> usize {
-    if work_items < PARALLEL_GATHER_MIN_ROWS {
+/// Upper bound on concurrent gather threads for one Engram reader given the
+/// allowed CPUs in its scheduling domain (NUMA socket when pinned, else host),
+/// how many Engram delivery groups share that domain, and the total TP world size.
+pub(super) fn gather_thread_cap(
+    domain_cpus: usize,
+    groups_in_domain: usize,
+    world_size: usize,
+) -> usize {
+    let domain_cpus = domain_cpus.max(1);
+    let groups = groups_in_domain.max(1);
+    let per_group = (domain_cpus / groups).max(1);
+    let upper = if world_size >= 8 {
+        MAX_GATHER_THREADS_HIGH_TP
+    } else {
+        MAX_GATHER_THREADS
+    };
+    per_group.min(upper).max(1)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn default_max_gather_threads(numa_node: Option<u32>) -> usize {
+    gather_thread_cap(crate::numa::domain_cpu_count(numa_node), 1, 1)
+}
+
+fn gather_thread_count_with_cap(work_items: usize, max_threads: usize) -> usize {
+    if work_items < PARALLEL_GATHER_MIN_ROWS || max_threads <= 1 {
         return 1;
     }
-    std::thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1)
-        .clamp(1, MAX_GATHER_THREADS)
-        .min(work_items.div_ceil(PARALLEL_GATHER_MIN_ROWS / 2))
+    max_threads.min(work_items.div_ceil(PARALLEL_GATHER_MIN_ROWS / 2))
 }
 
 struct CachedReader {
@@ -755,10 +925,12 @@ fn copy_cached_hits(
     weights: usize,
     scales: usize,
     total_rows: usize,
+    numa_node: Option<u32>,
+    max_gather_threads: usize,
 ) {
     let scale_base = total_rows * weights;
     let output_base = output.as_mut_ptr() as usize;
-    let threads = gather_thread_count(hits.len());
+    let threads = gather_thread_count_with_cap(hits.len(), max_gather_threads);
     if threads <= 1 {
         copy_cached_hits_slice(hits, requests, output_base, scale_base, weights, scales);
         return;
@@ -769,6 +941,7 @@ fn copy_cached_hits(
         let first = parts.next().unwrap_or(&[]);
         for part in parts {
             scope.spawn(move || {
+                crate::numa::pin_current_thread(numa_node, "flare-engram-cache-gather");
                 copy_cached_hits_slice(part, requests, output_base, scale_base, weights, scales);
             });
         }
@@ -881,6 +1054,8 @@ impl CachedReader {
             weights,
             scales,
             ids.len(),
+            self.disk.numa_node,
+            self.disk.max_gather_threads,
         );
         self.disk.stats.hits.fetch_add(hits, Ordering::Relaxed);
         self.disk
@@ -946,9 +1121,21 @@ fn gather_resident_slice(data: &[u8], row_bytes: usize, ids: &[i64], output: &mu
     }
 }
 
-fn gather_resident(data: &Resident, row_bytes: usize, ids: &[i64], output: &mut [u8]) {
+fn gather_resident(
+    data: &Resident,
+    row_bytes: usize,
+    ids: &[i64],
+    output: &mut [u8],
+    numa_node: Option<u32>,
+    max_gather_threads: usize,
+) {
     let data = data.bytes();
-    let threads = gather_thread_count(ids.len());
+    let total_bytes = ids.len().saturating_mul(row_bytes);
+    let threads = if row_bytes == 0 || total_bytes < PARALLEL_GATHER_MIN_BYTES {
+        1
+    } else {
+        gather_thread_count_with_cap(ids.len(), max_gather_threads)
+    };
     if threads <= 1 {
         gather_resident_slice(data, row_bytes, ids, output);
         return;
@@ -960,14 +1147,69 @@ fn gather_resident(data: &Resident, row_bytes: usize, ids: &[i64], output: &mut 
         let first_ids = id_chunks.next().unwrap_or(&[]);
         let first_out = out_chunks.next().unwrap_or(&mut []);
         for (id_chunk, out_chunk) in id_chunks.zip(out_chunks) {
-            scope.spawn(move || gather_resident_slice(data, row_bytes, id_chunk, out_chunk));
+            scope.spawn(move || {
+                crate::numa::pin_current_thread(numa_node, "flare-engram-gather");
+                gather_resident_slice(data, row_bytes, id_chunk, out_chunk);
+            });
         }
         gather_resident_slice(data, row_bytes, first_ids, first_out);
+    });
+}
+
+/// Gather both weight and scale planes of a RAM-resident table in a single parallel
+/// pass so large prefill chunks spawn half as many scoped helper threads and avoid
+/// spinning up extra OS threads for the small (~196 KiB) scale plane alone.
+fn gather_resident_planes(
+    planes: &[Plane; 2],
+    data: &[Arc<Resident>; 2],
+    ids: &[i64],
+    output: &mut [u8],
+    numa_node: Option<u32>,
+    max_gather_threads: usize,
+) {
+    let w_row = planes[0].row_bytes;
+    let s_row = planes[1].row_bytes;
+    let w_bytes = ids.len() * w_row;
+    let s_bytes = ids.len() * s_row;
+    let (w_out, rest) = output.split_at_mut(w_bytes);
+    let s_out = &mut rest[..s_bytes];
+    let w_data = data[0].bytes();
+    let s_data = data[1].bytes();
+    let total_bytes = w_bytes.saturating_add(s_bytes);
+    let threads = if w_row == 0 || s_row == 0 || total_bytes < PARALLEL_GATHER_MIN_BYTES {
+        1
+    } else {
+        gather_thread_count_with_cap(ids.len(), max_gather_threads)
+    };
+    if threads <= 1 {
+        gather_resident_slice(w_data, w_row, ids, w_out);
+        gather_resident_slice(s_data, s_row, ids, s_out);
+        return;
+    }
+    let chunk_rows = ids.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        let mut id_chunks = ids.chunks(chunk_rows);
+        let mut w_chunks = w_out.chunks_mut(chunk_rows * w_row);
+        let mut s_chunks = s_out.chunks_mut(chunk_rows * s_row);
+        let first_ids = id_chunks.next().unwrap_or(&[]);
+        let first_w = w_chunks.next().unwrap_or(&mut []);
+        let first_s = s_chunks.next().unwrap_or(&mut []);
+        for ((id_chunk, w_chunk), s_chunk) in id_chunks.zip(w_chunks).zip(s_chunks) {
+            scope.spawn(move || {
+                crate::numa::pin_current_thread(numa_node, "flare-engram-gather");
+                gather_resident_slice(w_data, w_row, id_chunk, w_chunk);
+                gather_resident_slice(s_data, s_row, id_chunk, s_chunk);
+            });
+        }
+        gather_resident_slice(w_data, w_row, first_ids, first_w);
+        gather_resident_slice(s_data, s_row, first_ids, first_s);
     });
 }
 pub(crate) struct Reader {
     data: Data,
     stats: Arc<Stats>,
+    numa_node: Option<u32>,
+    max_gather_threads: usize,
 }
 impl Reader {
     #[cfg(test)]
@@ -990,6 +1232,8 @@ impl Reader {
             false,
         )
     }
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(clippy::too_many_arguments)]
     pub fn from_files(
         files: &[Arc<File>],
         planes: &[Plane; 2],
@@ -1000,21 +1244,66 @@ impl Reader {
         workers: usize,
         resident_scales: bool,
     ) -> Result<Self> {
+        Self::from_files_with_numa(
+            files,
+            planes,
+            resident,
+            cache_bytes,
+            max_rows,
+            stats,
+            workers,
+            resident_scales,
+            None,
+            default_max_gather_threads(None),
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_files_with_numa(
+        files: &[Arc<File>],
+        planes: &[Plane; 2],
+        resident: bool,
+        cache_bytes: usize,
+        max_rows: usize,
+        stats: Arc<Stats>,
+        workers: usize,
+        resident_scales: bool,
+        numa_node: Option<u32>,
+        max_gather_threads: usize,
+    ) -> Result<Self> {
         if resident && cache_bytes != 0 {
             return Err("embedding row cache requires disk table storage".into());
         }
         if planes.iter().any(|plane| plane.file >= files.len()) {
             return Err("embedding plane references an unknown file".into());
         }
+        let max_gather_threads = max_gather_threads.max(1);
         let data = if resident {
             Data::Ram([
-                Arc::new(Resident::load(&files[planes[0].file], planes[0])?),
-                Arc::new(Resident::load(&files[planes[1].file], planes[1])?),
+                Arc::new(Resident::load_on_node(
+                    &files[planes[0].file],
+                    planes[0],
+                    numa_node,
+                )?),
+                Arc::new(Resident::load_on_node(
+                    &files[planes[1].file],
+                    planes[1],
+                    numa_node,
+                )?),
             ])
         } else {
-            let mut disk = DiskReader::from_files(files, stats.clone(), workers)?;
+            let mut disk = DiskReader::from_files(
+                files,
+                stats.clone(),
+                workers,
+                numa_node,
+                max_gather_threads,
+            )?;
             if resident_scales {
-                disk.resident_scales = Some(Resident::load(&files[planes[1].file], planes[1])?);
+                disk.resident_scales = Some(Resident::load_on_node(
+                    &files[planes[1].file],
+                    planes[1],
+                    numa_node,
+                )?);
                 stats.resident_scale_bytes.fetch_add(planes[1].resident_bytes()? as u64, Ordering::Relaxed);
             }
             if cache_bytes != 0 {
@@ -1028,13 +1317,30 @@ impl Reader {
                 Data::Disk(disk)
             }
         };
-        Ok(Self { data, stats })
+        Ok(Self {
+            data,
+            stats,
+            numa_node,
+            max_gather_threads,
+        })
     }
     #[cfg(unix)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn resident(data: [Arc<Resident>; 2], stats: Arc<Stats>) -> Self {
+        Self::resident_with_numa(data, stats, None, default_max_gather_threads(None))
+    }
+    #[cfg(unix)]
+    pub(super) fn resident_with_numa(
+        data: [Arc<Resident>; 2],
+        stats: Arc<Stats>,
+        numa_node: Option<u32>,
+        max_gather_threads: usize,
+    ) -> Self {
         Self {
             data: Data::Ram(data),
             stats,
+            numa_node,
+            max_gather_threads: max_gather_threads.max(1),
         }
     }
     pub fn gather(&mut self, planes: &[Plane; 2], ids: &[i64], output: &mut [u8]) -> Result<()> {
@@ -1054,11 +1360,14 @@ impl Reader {
             Data::Disk(reader) => reader.gather(planes, ids, output),
             Data::Cached(reader) => reader.gather(planes, ids, output),
             Data::Ram(data) => {
-                let mut base = 0;
-                for (plane, data) in planes.iter().zip(data) {
-                    gather_resident(data, plane.row_bytes, ids, &mut output[base..]);
-                    base += ids.len() * plane.row_bytes;
-                }
+                gather_resident_planes(
+                    planes,
+                    data,
+                    ids,
+                    output,
+                    self.numa_node,
+                    self.max_gather_threads,
+                );
                 Ok(())
             }
         };
@@ -1777,6 +2086,139 @@ mod tests {
             .set_len(4096)
             .unwrap();
         assert!(reader.gather(&planes, &ids, &mut vec![0u8; expected.len()]).is_err());
+        // Restoring the file after mid-window truncation confirms the lane drained
+        // every in-flight completion and recycled all slots cleanly.
+        std::fs::write(&path, &bytes).unwrap();
+        let mut recovered = vec![0xA5u8; expected.len()];
+        reader.gather(&planes, &ids, &mut recovered).unwrap();
+        assert_eq!(recovered, expected);
+        reader.gather(&planes, &[], &mut []).unwrap();
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn unix_disk_multi_file_fixed_and_fd_fallback_recover_after_truncation() {
+        let root = std::env::temp_dir().join(format!(
+            "helios-engram-unix-multifile-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let rows = 4096;
+        let width = 4109;
+        let offset = 4093;
+        let planes = std::array::from_fn(|file| Plane {
+            file,
+            offset: offset as u64,
+            nbytes: rows * width,
+            row_bytes: width,
+        });
+        let paths: Vec<_> = (0..2).map(|file| root.join(format!("{file}.bin"))).collect();
+        let bytes: Vec<Vec<u8>> = (0..2)
+            .map(|file| {
+                (0..offset + rows * width)
+                    .map(|i| ((i * 19 + i / 37 + file * 83) % 251) as u8)
+                    .collect()
+            })
+            .collect();
+        for (path, data) in paths.iter().zip(&bytes) {
+            std::fs::write(path, data).unwrap();
+        }
+        // Stride 20 rows (~82 KiB > 64 KiB CHUNK) across 2 files yields > DEPTH distinct reads.
+        let ids: Vec<i64> = (0..180)
+            .map(|i| match i % 23 {
+                0 => -1,
+                1 => 20,
+                _ => ((i * 20) % rows) as i64,
+            })
+            .collect();
+        let check = |reader: &mut DiskReader, subset: &[i64]| {
+            let mut expected = Vec::with_capacity(subset.len() * width * 2);
+            for plane in planes {
+                for &id in subset {
+                    if id < 0 {
+                        expected.extend(std::iter::repeat_n(0, width));
+                    } else {
+                        let start = offset + id as usize * width;
+                        expected.extend_from_slice(&bytes[plane.file][start..start + width]);
+                    }
+                }
+            }
+            let mut guarded = vec![0xA5u8; expected.len() + 64];
+            reader
+                .gather(&planes, subset, &mut guarded[32..32 + expected.len()])
+                .unwrap();
+            assert_eq!(&guarded[32..32 + expected.len()], expected);
+            assert!(
+                guarded[..32]
+                    .iter()
+                    .chain(&guarded[32 + expected.len()..])
+                    .all(|&b| b == 0xA5)
+            );
+        };
+        let files: Vec<_> = paths
+            .iter()
+            .map(|path| Arc::new(open_file(path).unwrap()))
+            .collect();
+        let mut baseline_reads = None;
+        for workers in [1, 2, 4, 8] {
+            for force_raw_fd in [false, true] {
+                let stats = Arc::new(Stats::default());
+                let mut reader = DiskReader::from_files(
+                    &files,
+                    stats.clone(),
+                    workers,
+                    None,
+                    default_max_gather_threads(None),
+                )
+                .unwrap();
+                if force_raw_fd {
+                    for lane in &mut reader.lanes {
+                        lane.fixed_files = false;
+                    }
+                }
+                for count in [0, 1, 17, ids.len()] {
+                    check(&mut reader, &ids[..count]);
+                }
+                let reads = stats.disk_reads.load(Ordering::Relaxed);
+                assert!(reads > DEPTH as u64);
+                if let Some(expected) = baseline_reads {
+                    assert_eq!(reads, expected);
+                } else {
+                    baseline_reads = Some(reads);
+                }
+                OpenOptions::new()
+                    .write(true)
+                    .open(&paths[1])
+                    .unwrap()
+                    .set_len(0)
+                    .unwrap();
+                assert!(
+                    reader
+                        .gather(&planes, &ids, &mut vec![0u8; ids.len() * width * 2])
+                        .is_err()
+                );
+                std::fs::write(&paths[1], &bytes[1]).unwrap();
+                check(&mut reader, &ids);
+                check(&mut reader, &[rows as i64 - 1, -1, 0]);
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn gather_thread_cap_bounds_high_tp_and_preserves_single_group() {
+        assert_eq!(gather_thread_cap(64, 1, 1), MAX_GATHER_THREADS);
+        assert_eq!(gather_thread_cap(64, 2, 2), MAX_GATHER_THREADS);
+        assert_eq!(gather_thread_cap(32, 4, 4), 8);
+        assert_eq!(gather_thread_cap(64, 4, 8), MAX_GATHER_THREADS_HIGH_TP);
+        assert_eq!(gather_thread_cap(128, 4, 8), MAX_GATHER_THREADS_HIGH_TP);
+        assert_eq!(gather_thread_cap(16, 8, 8), 2);
+        assert_eq!(gather_thread_cap(4, 8, 8), 1);
+
+        assert_eq!(gather_thread_count_with_cap(PARALLEL_GATHER_MIN_ROWS - 1, 4), 1);
+        assert_eq!(gather_thread_count_with_cap(12_288, 4), 4);
+        assert_eq!(gather_thread_count_with_cap(3_000, 16), 3);
+        assert_eq!(gather_thread_count_with_cap(12_288, 1), 1);
     }
 }

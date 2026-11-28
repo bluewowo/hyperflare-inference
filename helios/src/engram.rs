@@ -196,12 +196,19 @@ pub(crate) fn staging_bytes(index: &Index, max_tokens: usize) -> Result<u64> {
 struct Staging {
     data: PinnedHost,
     ready: PinnedHost,
+    has_error: AtomicBool,
     error: Mutex<Option<Error>>,
 }
 impl Staging {
     fn signal(&self, generation: u32) {
         unsafe { &*(self.ready.address() as *const AtomicU32) }
             .store(generation, Ordering::Release);
+    }
+    fn error(&self) -> Option<Error> {
+        if !self.has_error.load(Ordering::Acquire) {
+            return None;
+        }
+        self.error.lock().unwrap().clone()
     }
 }
 enum Requests {
@@ -220,9 +227,12 @@ impl Requests {
             Self::Device { rows, .. } => *rows,
         }
     }
-    fn read(self, cancelled: &AtomicBool) -> Result<Vec<i64>> {
+    fn read_into<'a>(self, scratch: &'a mut Vec<i64>, cancelled: &AtomicBool) -> Result<&'a [i64]> {
         match self {
-            Self::Host(ids) => Ok(ids),
+            Self::Host(ids) => {
+                *scratch = ids;
+                Ok(scratch.as_slice())
+            }
             Self::Device {
                 address,
                 flag,
@@ -230,15 +240,43 @@ impl Requests {
                 rows,
             } => {
                 let ready = unsafe { &*(flag as *const AtomicU64) };
-                while ready.load(Ordering::Acquire) != sequence {
-                    if cancelled.load(Ordering::Acquire) {
-                        return Err("n-gram request cancelled".into());
+                // Hot-spin briefly for sub-microsecond wakeup when the GPU is
+                // already writing the request buffer, then fall back to hardware
+                // wait + cooperative yield so 16 TP8 Engram worker threads do not
+                // starve rank_loop / Worker::run across pipelined ~8ms steps.
+                let mut current = ready.load(Ordering::Acquire);
+                if current != sequence {
+                    let hot_start = std::time::Instant::now();
+                    const HOT_SPIN_US: u64 = 100;
+                    let mut spins = 0u32;
+                    while current != sequence {
+                        if cancelled.load(Ordering::Acquire) {
+                            return Err("n-gram request cancelled".into());
+                        }
+                        if spins < 64 {
+                            std::hint::spin_loop();
+                            spins = spins.wrapping_add(1);
+                        } else if hot_start.elapsed() < std::time::Duration::from_micros(HOT_SPIN_US) {
+                            std::hint::spin_loop();
+                            spins = 0;
+                        } else if !crate::execution::wait_u64_change(ready, current, 50) {
+                            std::thread::yield_now();
+                        }
+                        current = ready.load(Ordering::Acquire);
                     }
-                    std::hint::spin_loop();
                 }
-                Ok(unsafe { std::slice::from_raw_parts(address as *const i64, rows) }.to_vec())
+                let slice = unsafe { std::slice::from_raw_parts(address as *const i64, rows) };
+                scratch.clear();
+                scratch.extend_from_slice(slice);
+                Ok(scratch.as_slice())
             }
         }
+    }
+    #[cfg(test)]
+    fn read(self, cancelled: &AtomicBool) -> Result<Vec<i64>> {
+        let mut scratch = Vec::new();
+        self.read_into(&mut scratch, cancelled)?;
+        Ok(scratch)
     }
 }
 const STAGING_FRAMES: usize = 2;
@@ -334,6 +372,8 @@ impl Shared {
         })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         index: Index,
         files: &[Arc<std::fs::File>],
@@ -346,9 +386,51 @@ impl Shared {
         workers: usize,
         resident_scales: bool,
     ) -> Result<Arc<Self>> {
+        let numa_node = crate::numa::device_numa_node(device);
+        Self::new_in_domain(
+            index,
+            files,
+            ranks,
+            max_tokens,
+            context,
+            device,
+            storage,
+            cache_bytes,
+            workers,
+            resident_scales,
+            numa_node,
+            1,
+            ranks,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_in_domain(
+        index: Index,
+        files: &[Arc<std::fs::File>],
+        ranks: usize,
+        max_tokens: usize,
+        context: usize,
+        device: i32,
+        storage: Storage,
+        cache_bytes: u64,
+        workers: usize,
+        resident_scales: bool,
+        numa_node: Option<u32>,
+        groups_in_domain: usize,
+        world_size: usize,
+    ) -> Result<Arc<Self>> {
         if storage == Storage::Ram && cache_bytes != 0 {
             return Err("embedding row cache requires disk table storage".into());
         }
+        let max_gather_threads = reader::gather_thread_cap(
+            crate::numa::domain_cpu_count(numa_node),
+            groups_in_domain,
+            world_size,
+        );
+        // Pin startup thread during resident loading, page-table population, and
+        // staging `cuMemHostAlloc` so pages land on `device`'s local NUMA socket.
+        let _pin = crate::numa::pin_scope(numa_node, "flare-engram-load");
         let index = Arc::new(index);
         let stats = Arc::new(Stats::default());
         let table_bytes: u128 = index
@@ -367,7 +449,7 @@ impl Shared {
                 let rows = max_tokens
                     .checked_mul(table.heads)
                     .ok_or("embedding row capacity exceeds host range")?;
-                reader::Reader::from_files(
+                reader::Reader::from_files_with_numa(
                     files,
                     &table.planes,
                     storage == Storage::Ram,
@@ -376,12 +458,17 @@ impl Shared {
                     stats.clone(),
                     workers,
                     resident_scales,
+                    numa_node,
+                    max_gather_threads,
                 )
             })
             .collect::<Result<Vec<_>>>()?;
-        Self::with_readers(index, readers, ranks, max_tokens, context, device, stats)
+        Self::with_readers(
+            index, readers, ranks, max_tokens, context, device, stats, numa_node,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn with_readers(
         index: Arc<Index>,
         readers: Vec<reader::Reader>,
@@ -390,19 +477,30 @@ impl Shared {
         context: usize,
         device: i32,
         stats: Arc<Stats>,
+        numa_node: Option<u32>,
     ) -> Result<Arc<Self>> {
         if ranks == 0 || ranks > 16 || max_tokens == 0 || readers.len() != index.tables.len() {
             return Err("invalid embedding delivery geometry".into());
         }
+        let _pin = crate::numa::pin_scope(numa_node, "flare-engram-staging");
         let stream = Stream::open(context, device)?;
         let mut layers = Vec::new();
         for (table, mut reader) in index.tables.iter().zip(readers) {
             let staging_bytes = table.staging_payload_bytes(max_tokens)?;
             let mut staging = Vec::with_capacity(STAGING_FRAMES);
             for _ in 0..STAGING_FRAMES {
+                // Single-rank delivery groups only upload from `data` on this context, so
+                // ordinary pinned host memory avoids mapping staging across every GPU's
+                // page tables; multi-rank shared groups require portable mapped storage.
+                let data = if ranks == 1 {
+                    stream.host_buffer(staging_bytes)?
+                } else {
+                    stream.mapped_host_buffer(staging_bytes)?
+                };
                 staging.push(Staging {
-                    data: stream.mapped_host_buffer(staging_bytes)?,
+                    data,
                     ready: stream.mapped_host_buffer(4)?,
+                    has_error: AtomicBool::new(false),
                     error: Mutex::new(None),
                 });
             }
@@ -415,11 +513,18 @@ impl Shared {
             let buffers = staging.clone();
             let planes = table.planes;
             let row_bytes = planes.iter().map(|p| p.row_bytes).sum::<usize>();
+            let max_rows = max_tokens.saturating_mul(table.heads);
             let cancelled = Arc::new(AtomicBool::new(false));
             let stop = cancelled.clone();
+            let worker_name = format!("flare-{}", table.event);
+            let worker_label = worker_name.clone();
             let worker = thread::Builder::new()
-                .name(format!("flare-{}", table.event))
+                .name(worker_name)
                 .spawn(move || {
+                    crate::numa::pin_current_thread(numa_node, &worker_label);
+                    // Reuse one per-worker buffer across steps to eliminate
+                    // steady-state per-step heap allocations across all 16 TP8 workers.
+                    let mut ids_scratch: Vec<i64> = Vec::with_capacity(max_rows);
                     while let Ok(job) = receiver.recv() {
                         // Each frame stays owned until every rank retires its consuming graph.
                         // The reader alone writes its data before publishing the ready flag.
@@ -434,13 +539,14 @@ impl Shared {
                             if stop.load(Ordering::Acquire) {
                                 return Err("n-gram request cancelled".into());
                             }
-                            let ids = job.requests.read(&stop)?;
-                            reader.gather(&planes, &ids, output)
+                            let ids = job.requests.read_into(&mut ids_scratch, &stop)?;
+                            reader.gather(&planes, ids, output)
                         }))
                         .unwrap_or_else(|_| Err("Engram reader panicked".into()));
                         if let Err(error) = result {
                             output.fill(0);
                             *buffers.error.lock().unwrap() = Some(error);
+                            buffers.has_error.store(true, Ordering::Release);
                             stop.store(true, Ordering::Release);
                         }
                         // Release failed reads too, so graph shutdown can drain before reporting the error.
@@ -478,12 +584,12 @@ impl Shared {
             return Err("Engram input exceeds staged capacity".into());
         }
         let layer = &self.layers[table];
-        let states = layer.state.lock().unwrap();
         for staging in layer.staging.iter() {
-            if let Some(error) = staging.error.lock().unwrap().as_ref() {
-                return Err(error.clone());
+            if let Some(error) = staging.error() {
+                return Err(error);
             }
         }
+        let states = layer.state.lock().unwrap();
         let mut state = states[sequence as usize % STAGING_FRAMES];
         state.prepare(rank, sequence, rows, self.ranks)?;
         Ok(())
@@ -501,15 +607,20 @@ impl Shared {
             return Err("Engram input exceeds staged capacity".into());
         }
         let layer = &self.layers[table];
-        let mut states = layer.state.lock().unwrap();
-        for staging in layer.staging.iter() {
-            if let Some(error) = staging.error.lock().unwrap().as_ref() {
-                return Err(error.clone());
-            }
-        }
         let frame = sequence as usize % STAGING_FRAMES;
-        let mut state = states[frame];
-        let fresh = state.prepare(rank, sequence, rows, self.ranks)?;
+        let (fresh, generation) = {
+            let mut states = layer.state.lock().unwrap();
+            for staging in layer.staging.iter() {
+                if let Some(error) = staging.error() {
+                    return Err(error);
+                }
+            }
+            let mut state = states[frame];
+            let fresh = state.prepare(rank, sequence, rows, self.ranks)?;
+            let generation = state.generation;
+            states[frame] = state;
+            (fresh, generation)
+        };
         if fresh {
             layer
                 .sender
@@ -517,21 +628,22 @@ impl Shared {
                 .unwrap()
                 .send(Job {
                     frame,
-                    generation: state.generation,
+                    generation,
                     requests,
                 })
                 .map_err(|_| "Engram reader disconnected")?;
         }
-        states[frame] = state;
-        Ok((rows, state.generation))
+        Ok((rows, generation))
     }
     fn finish(&self, rank: usize, sequence: u64) -> Result<()> {
         let mut error = None;
         for layer in &self.layers {
-            let mut states = layer.state.lock().unwrap();
             let frame = sequence as usize % STAGING_FRAMES;
-            states[frame].finish(rank, sequence)?;
-            error = error.or_else(|| layer.staging[frame].error.lock().unwrap().clone());
+            {
+                let mut states = layer.state.lock().unwrap();
+                states[frame].finish(rank, sequence)?;
+            }
+            error = error.or_else(|| layer.staging[frame].error());
         }
         error.map_or(Ok(()), Err)
     }
@@ -633,6 +745,7 @@ impl Transfers {
         Ok(())
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn enqueue(
         &self,
         sequence: u64,
@@ -641,6 +754,18 @@ impl Transfers {
         inputs_ready: &Event,
     ) -> Result<()> {
         self.validate(sequence, tokens, uploads)?;
+        self.enqueue_validated(sequence, tokens, uploads, inputs_ready)
+    }
+
+    /// Enqueue Engram row delivery after [`Self::validate`] has already checked
+    /// this submission's capacity, frame state, and hash uploads.
+    pub(crate) fn enqueue_validated(
+        &self,
+        sequence: u64,
+        tokens: usize,
+        uploads: &[Upload<'_>],
+        inputs_ready: &Event,
+    ) -> Result<()> {
         for (i, (transfer, table)) in self
             .layers
             .iter()

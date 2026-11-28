@@ -19,7 +19,8 @@ GIB = 1 << 30
 MIB = 1 << 20
 
 
-def _fixture_recipe(*, ranks=(1, 2, 4), row_shard_world_sizes=(2, 4), joint_tuning=True):
+def _fixture_recipe(*, ranks=(1, 2, 4), row_shard_world_sizes=(2, 4),
+                    replicated_attention_bytes=None, joint_tuning=True):
     speculation = Speculation(draft_tokens=3)
     checkpoint = Checkpoint(
         alias="fixture-tp-model",
@@ -47,7 +48,9 @@ def _fixture_recipe(*, ranks=(1, 2, 4), row_shard_world_sizes=(2, 4), joint_tuni
         sampling_defaults=SamplingDefaults(temperature=1.0, top_p=1.0, top_k=-1),
         speculation=speculation,
         joint_tuning=joint_tuning,
+        benchmark_world_sizes=(2, 4),
         row_shard_prefill_world_sizes=row_shard_world_sizes,
+        replicated_attention_bytes=replicated_attention_bytes,
     )
 
 
@@ -57,17 +60,22 @@ def _gpu(index, free_gib=80, capability=(12, 0)):
 
 
 @pytest.mark.parametrize("command", ["export", "debug-serve", "bench"])
-def test_row_shard_prefill_flag_is_model_agnostic(command, capsys):
+@pytest.mark.parametrize(
+    ("flag", "attr"),
+    [("--row-shard-prefill", "row_shard_prefill"), ("--row-shard-attention", "row_shard_attention")],
+)
+def test_row_shard_flags_are_model_agnostic(command, flag, attr, capsys):
     parser = _parser()
-    assert not parser.parse_args([command, "fixture-tp-model"]).row_shard_prefill
-    assert parser.parse_args([command, "fixture-tp-model", "--row-shard-prefill"]).row_shard_prefill
+    assert not getattr(parser.parse_args([command, "fixture-tp-model"]), attr)
+    assert getattr(parser.parse_args([command, "fixture-tp-model", flag]), attr)
 
     with pytest.raises(SystemExit) as exc:
         _parser().parse_args([command, "--help"])
     assert exc.value.code == 0
     help_text = capsys.readouterr().out
-    section = help_text.split("--row-shard-prefill", 1)[1].split("--lock-gpu-clocks", 1)[0]
+    section = help_text.split(flag, 1)[1].split("--lock-gpu-clocks", 1)[0]
     assert "DeepSeek" not in section
+    assert "supported TP recipes" in section
 
 
 def test_derive_forwards_row_shard_prefill_and_rejects_joint_tuning(tmp_path):
@@ -95,3 +103,122 @@ def test_derive_forwards_row_shard_prefill_and_rejects_joint_tuning(tmp_path):
             configuration, model, host, gpus="0,1", concurrency=concurrency,
             speculation=recipe.speculation, row_shard_prefill=True, joint_tuning=True,
         )
+
+
+def test_row_shard_attention_forwarding_and_serve_progress(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from ignition.cli import bench, serve
+
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text("")
+    configuration = Configuration.load(cfg_path)
+    recipe = _fixture_recipe(
+        replicated_attention_bytes=lambda w, *, prompt_logprobs=False, mtp_only=False: 2 * GIB,
+    )
+    model = ResolvedModel(recipe, recipe.checkpoints[0], "alias")
+    host = preparation.Host(tuple(_gpu(i) for i in range(4)), None)
+    concurrency = configuration.max_concurrency(model.checkpoint.alias, recipe.concurrency, None)
+
+    derived = preparation.derive(
+        configuration, model, host, gpus="0,1", concurrency=concurrency,
+        speculation=recipe.speculation, row_shard_prefill=True, row_shard_attention=True,
+    )
+    assert derived.row_shard_attention and derived.to_dict()["row_shard_attention"] is True
+
+    class StopAfterSelect(RuntimeError):
+        pass
+
+    seen = []
+    stage_updates = []
+
+    def spy_derive(*args, **kwargs):
+        seen.append((kwargs["row_shard_prefill"], kwargs["row_shard_attention"]))
+        return derived
+
+    @contextmanager
+    def fake_phase(_progress, label, **_kwargs):
+        class Stage:
+            def update(self, detail):
+                stage_updates.append((label, detail))
+        yield Stage()
+        if label == "Select GPUs":
+            raise StopAfterSelect()
+
+    monkeypatch.setattr(serve.Configuration, "load", lambda _path: configuration)
+    monkeypatch.setattr(serve, "_publisher", lambda *_a, **_kw: None)
+    monkeypatch.setattr(serve, "resolve_model", lambda _cfg, _arg: model)
+    monkeypatch.setattr(serve.Host, "discover", lambda: host)
+    monkeypatch.setattr(serve, "derive", spy_derive)
+    monkeypatch.setattr("ignition.progress.phase", fake_phase)
+    args = _parser().parse_args(
+        ["export", "fixture-tp-model", "--config", str(cfg_path), "--gpus", "0,1",
+         "--row-shard-prefill", "--row-shard-attention"]
+    )
+    with pytest.raises(StopAfterSelect):
+        serve._prepare(args)
+    assert seen == [(True, True)]
+    assert any(
+        label == "Select GPUs" and " · row-sharded prefill · row-sharded attention" in detail
+        for label, detail in stage_updates
+    )
+
+    bench_seen = []
+
+    def spy_bench_derive(*args, **kwargs):
+        bench_seen.append((kwargs["row_shard_prefill"], kwargs["row_shard_attention"]))
+        raise StopAfterSelect()
+
+    monkeypatch.setattr(bench.Configuration, "load", lambda _path: configuration)
+    monkeypatch.setattr(bench, "resolve_model", lambda _cfg, _arg: model)
+    monkeypatch.setattr(bench.Host, "discover", lambda: host)
+    monkeypatch.setattr(bench, "derive", spy_bench_derive)
+    bench_args = _parser().parse_args(
+        ["bench", "fixture-tp-model", "--config", str(cfg_path), "--gpus", "0,1",
+         "--row-shard-prefill", "--row-shard-attention"]
+    )
+    with pytest.raises(StopAfterSelect):
+        bench.run(bench_args)
+    assert bench_seen == [(True, True)]
+
+
+def test_copy_verify_shapes_cli_parsing_and_validation():
+    from dataclasses import replace
+
+    parser = _parser()
+    base_args = parser.parse_args(["export", "fixture-tp-model"])
+    assert base_args.copy_verify_shapes is None
+
+    wide_args = parser.parse_args(
+        ["export", "fixture-tp-model", "--copy-verify-shapes", "1x16,1x24,2x16,4x16"]
+    )
+    assert wide_args.copy_verify_shapes == "1x16,1x24,2x16,4x16"
+
+    packed_spec = Speculation(
+        draft_tokens=7,
+        token_capacity=128,
+        packed_verification=True,
+        draft_prefix_selection="gpu",
+        graph_budget=64,
+    )
+    recipe = replace(_fixture_recipe(), speculation=packed_spec)
+    model = ResolvedModel(recipe, recipe.checkpoints[0], "alias")
+
+    resolved = preparation.speculation(wide_args, model)
+    assert resolved is not None
+    assert resolved.copy_verify_shapes == ((1, 16), (1, 24), (2, 16), (4, 16))
+
+    default_resolved = preparation.speculation(base_args, model)
+    assert default_resolved is not None
+    assert default_resolved.copy_verify_shapes == ()
+
+    no_mtp_args = parser.parse_args(
+        ["export", "fixture-tp-model", "--no-mtp", "--copy-verify-shapes", "1x16"]
+    )
+    with pytest.raises(UsageError, match="--no-mtp"):
+        preparation.speculation(no_mtp_args, model)
+
+    narrow_args = parser.parse_args(
+        ["export", "fixture-tp-model", "--copy-verify-shapes", "1x8"]
+    )
+    with pytest.raises(UsageError, match="exceed base width"):
+        preparation.speculation(narrow_args, model)

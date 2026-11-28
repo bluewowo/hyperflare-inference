@@ -20,6 +20,7 @@ pub(crate) use cost::observed_duration_ns;
 pub use policy::{PolicyConfig, RequestAccounting};
 use refresh::PlanOrigin;
 pub use sharing::{EvictedCheckpoint, NextAdmission};
+pub mod sam;
 pub mod speculation;
 pub(crate) mod decoded_history;
 mod rounds;
@@ -113,6 +114,8 @@ pub struct SchedulerCapabilities {
 pub struct SchedulerStats {
     pub cache_lookups: u64,
     pub cache_hits: u64,
+    /// Prompt tokens of admitted requests offered to GPU prefix lookups.
+    pub cache_lookup_tokens: u64,
     pub reused_tokens: u64,
     pub snapshot_publications: u64,
     pub snapshot_evictions: u64,
@@ -127,6 +130,10 @@ pub struct SchedulerStats {
     pub snapshot_backing_pages: usize,
     pub cached_checkpoints: usize,
     pub cached_pages: usize,
+    /// Distinct KV pages active requests reference: private pages plus their pinned prefix-checkpoint pages.
+    pub request_pages: usize,
+    /// KV pages reserved for active requests' growth and not yet written.
+    pub reserved_pages: usize,
     pub host_lookups: u64,
     pub host_hits: u64,
     pub host_reused_tokens: u64,
@@ -261,6 +268,8 @@ pub struct LiveRequest {
     prefill_spans: Vec<std::ops::Range<usize>>,
     copy_proposal: Option<speculation::CopyProposal>,
     pub(crate) decoded_sequence: decoded_history::DecodedSequence,
+    sam: Option<sam::PromptOutputSAM>,
+    copy_calibration: Option<speculation::CopyCalibration>,
     growable_output: bool,
     /// Finishing to free its pages; the runtime readmits its history instead of completing it.
     preempted: bool,
@@ -377,6 +386,9 @@ impl LiveRequest {
         self.copy_proposal
             .as_ref()
             .filter(|p| p.consumed == self.consumed_tokens)
+    }
+    pub fn sam(&self) -> Option<&sam::PromptOutputSAM> {
+        self.sam.as_ref()
     }
     pub fn pages(&self) -> impl Iterator<Item = PageId> + '_ {
         self.shared_pages.iter().chain(&self.private_pages).copied()
@@ -662,7 +674,7 @@ pub struct RequestScheduler {
     stats: SchedulerStats,
     speculative_widths: Vec<usize>,
     speculative_fixed_width: Option<usize>,
-    speculative_catalog: [Vec<usize>; 7],
+    speculative_catalog: [Vec<usize>; crate::execution::BATCH_CAPACITIES.len()],
     prefill_catalog: Vec<usize>,
     terminal_prefill_catalog: Vec<usize>,
     scored_prefill_catalog: Vec<usize>,
@@ -712,7 +724,7 @@ impl RequestScheduler {
             return Err("invalid model scheduling capabilities".into());
         }
 
-        if !crate::execution::BATCH_CAPACITIES.contains(&limits.request_slots)
+        if !crate::execution::REQUIRED_BATCH_CAPACITIES.contains(&limits.request_slots)
             || limits.max_active > limits.request_slots
             || !(1..=REQUEST_LANES).contains(&limits.max_active)
             || limits.max_sequence_tokens == 0
@@ -1004,10 +1016,12 @@ impl RequestScheduler {
         if self.submitted != Fence(0) || self.slots.iter().any(|s| s.request.is_some()) {
             return Err("speculative graphs must be selected before admission".into());
         }
-        let mut catalog: [Vec<usize>; 7] = Default::default();
+        let mut catalog: [Vec<usize>; crate::execution::BATCH_CAPACITIES.len()] = Default::default();
         for &(batch, width) in shapes {
-            if !crate::execution::BATCH_CAPACITIES.contains(&batch)
-                || batch > self.limits.max_active.next_power_of_two()
+            let Some(index) = crate::execution::batch_capacity_index(batch) else {
+                return Err("loaded speculative shape is outside runtime limits".into());
+            };
+            if batch > self.limits.max_active.next_power_of_two()
                 || !self.speculative_widths.contains(&width)
                 || self
                     .speculative_fixed_width
@@ -1015,20 +1029,26 @@ impl RequestScheduler {
             {
                 return Err("loaded speculative shape is outside runtime limits".into());
             }
-            let widths = &mut catalog[batch.trailing_zeros() as usize];
+            let widths = &mut catalog[index];
             if widths.contains(&width) {
                 return Err("duplicate speculative graph shape".into());
             }
             widths.push(width);
         }
-        for widths in
-            &mut catalog[..self.limits.max_active.next_power_of_two().ilog2() as usize + 1]
-        {
+        let max_batch = self.limits.max_active.next_power_of_two();
+        for (index, widths) in catalog.iter_mut().enumerate() {
+            let batch = crate::execution::BATCH_CAPACITIES[index];
+            if batch > max_batch {
+                continue;
+            }
             widths.sort_unstable();
             if let Some(fixed) = self.speculative_fixed_width.filter(|fixed| widths.contains(fixed)) {
                 widths.retain(|w| *w == fixed);
             }
-            if !self.speculative_widths.is_empty() && widths.is_empty() {
+            if !self.speculative_widths.is_empty()
+                && widths.is_empty()
+                && crate::execution::REQUIRED_BATCH_CAPACITIES.contains(&batch)
+            {
                 return Err("missing speculative graph for a runtime batch capacity".into());
             }
         }
@@ -1090,6 +1110,165 @@ impl RequestScheduler {
         self.decoded_history.as_ref().map_or((vec![-1; maximum], 0), |history| history.lookup(context, maximum))
     }
 
+    /// Returns copy draft proposals for a live request by querying its per-request
+    /// prompt+output suffix automaton first, falling back to the shared decoded-history
+    /// ring when the shared ring has a strictly longer match or the per-request SAM misses.
+    pub fn request_history_proposal(
+        &self,
+        handle: RequestHandle,
+        maximum: usize,
+    ) -> (Vec<i64>, usize) {
+        let (tokens, count, _) = self.request_history_proposal_with_match_len(handle, maximum);
+        (tokens, count)
+    }
+
+    fn shared_history_min_match_len(&self) -> usize {
+        if self.proposal_source == speculation::ProposalSource::Mtp {
+            8
+        } else {
+            4
+        }
+    }
+
+    /// Returns true when overlaying host copy drafts onto an MTP verification lane
+    /// is expected to match or beat the request's calibrated MTP acceptance.
+    fn mtp_copy_overlay_beneficial(&self, request: &LiveRequest, copy_len: usize) -> bool {
+        if copy_len == 0 {
+            return false;
+        }
+        let Some(calibration) = request.copy_calibration.as_ref() else {
+            return true;
+        };
+        if !calibration.has_observations() {
+            return true;
+        }
+        let width = copy_len + 1;
+        self.expected_copy_tokens(request, width) >= self.expected_speculative_tokens(request, width)
+    }
+
+    /// Returns copy draft proposals for an MTP verification lane, suppressing
+    /// copy overrides when request-local copy calibration shows MTP is stronger.
+    pub fn request_mtp_history_proposal(
+        &self,
+        handle: RequestHandle,
+        maximum: usize,
+    ) -> (Vec<i64>, usize) {
+        let cap = maximum
+            .min(self.capabilities.completion_token_capacity.saturating_sub(1))
+            .min(speculation::COPY_DRAFT_CAPACITY);
+        let (tokens, count, _) = self.request_history_proposal_with_match_len(handle, cap);
+        if count == 0 {
+            return (tokens, 0);
+        }
+        if self
+            .request(handle)
+            .is_ok_and(|request| !self.mtp_copy_overlay_beneficial(request, count))
+        {
+            return (vec![-1; cap], 0);
+        }
+        (tokens, count)
+    }
+
+    /// Returns `(padded_tokens, count, match_len)` for a live request's best copy proposal.
+    pub fn request_history_proposal_with_match_len(
+        &self,
+        handle: RequestHandle,
+        maximum: usize,
+    ) -> (Vec<i64>, usize, usize) {
+        let maximum = maximum
+            .min(self.capabilities.completion_token_capacity.saturating_sub(1))
+            .min(speculation::COPY_DRAFT_CAPACITY);
+        if maximum == 0 || self.decoded_history.is_none() {
+            return (vec![-1; maximum], 0, 0);
+        }
+        let Ok(request) = self.request(handle) else {
+            return (vec![-1; maximum], 0, 0);
+        };
+        let vocabulary = self.capabilities.vocabulary;
+        let sam_proposal = request.sam.as_ref().and_then(|sam| {
+            let mut proposal = sam.propose(maximum)?;
+            // Multimodal prompts may contain placeholder token IDs outside the model vocabulary.
+            if let Some(invalid) = proposal
+                .tokens
+                .iter()
+                .position(|&token| (token as usize) >= vocabulary)
+            {
+                proposal.tokens.truncate(invalid);
+            }
+            (!proposal.tokens.is_empty()).then_some(proposal)
+        });
+        let min_shared_match = self.shared_history_min_match_len();
+        let shared = self.decoded_history.as_ref().map(|history| {
+            history.lookup_min_match_len(request.tokens(), maximum, min_shared_match)
+        });
+        match (sam_proposal, shared) {
+            (Some(sam), Some((shared_tokens, shared_count, shared_match_len)))
+                if shared_count > 0 && shared_match_len > sam.match_len =>
+            {
+                (shared_tokens, shared_count, shared_match_len)
+            }
+            (Some(sam), _) => {
+                let match_len = sam.match_len;
+                let (padded, count) = sam.into_padded_i64(maximum);
+                (padded, count, match_len)
+            }
+            (None, Some((shared_tokens, shared_count, shared_match_len))) => {
+                (shared_tokens, shared_count, shared_match_len)
+            }
+            (None, None) => (vec![-1; maximum], 0, 0),
+        }
+    }
+
+    /// Returns `(available_copy_tokens, match_len)` for a live request without building
+    /// a padded upload vector.
+    pub(crate) fn request_copy_match_stats(
+        &self,
+        handle: RequestHandle,
+        maximum: usize,
+    ) -> (usize, usize) {
+        let maximum = maximum
+            .min(self.capabilities.completion_token_capacity.saturating_sub(1))
+            .min(speculation::COPY_DRAFT_CAPACITY);
+        if maximum == 0 || self.decoded_history.is_none() {
+            return (0, 0);
+        }
+        let Ok(request) = self.request(handle) else {
+            return (0, 0);
+        };
+        let vocabulary = self.capabilities.vocabulary;
+        let sam_stats = request.sam.as_ref().and_then(|sam| {
+            let proposal = sam.propose(maximum)?;
+            let valid_len = proposal
+                .tokens
+                .iter()
+                .position(|&token| (token as usize) >= vocabulary)
+                .unwrap_or(proposal.tokens.len());
+            (valid_len > 0).then_some((valid_len, proposal.match_len))
+        });
+        let min_shared_match = self.shared_history_min_match_len();
+        let shared = self
+            .decoded_history
+            .as_ref()
+            .map(|history| {
+                history.match_stats_min_match_len(request.tokens(), maximum, min_shared_match)
+            })
+            .filter(|&(count, _)| count > 0);
+        match (sam_stats, shared) {
+            (Some((_sam_len, sam_match)), Some((shared_len, shared_match)))
+                if shared_match > sam_match =>
+            {
+                (shared_len, shared_match)
+            }
+            (Some(sam), _) => sam,
+            (None, Some(shared)) => shared,
+            (None, None) => (0, 0),
+        }
+    }
+
+    pub fn is_copy_only_step(&self, step: &ScheduledStep) -> bool {
+        self.costs.is_copy_only_step(step)
+    }
+
     #[cfg(feature = "server")]
     pub(crate) fn resume_decoded_sequence(
         &mut self,
@@ -1110,7 +1289,11 @@ impl RequestScheduler {
         let mut sequence = self.request(handle)?.decoded_sequence;
         if let Some(history) = &mut self.decoded_history {
             history.append(&mut sequence, token);
-            self.request_mut(handle)?.decoded_sequence = sequence;
+            let request = self.request_mut(handle)?;
+            request.decoded_sequence = sequence;
+            if let Some(sam) = &mut request.sam {
+                sam.push_token(token);
+            }
         }
         Ok(())
     }
@@ -1152,11 +1335,15 @@ impl RequestScheduler {
         self.refresh.credit_ns
     }
 
+    /// Validates that no execution is in flight across an idle gap.
+    ///
+    /// Timing-refresh and acceptance-learning ledgers retain bounded earned credit
+    /// (`<= CREDIT_CAP_NS`) and negative debt across idle intervals because idle adds
+    /// neither credit nor ordinary duration.
     pub fn idle(&mut self) -> Result<()> {
         if !self.submissions.is_empty() {
             return Err("idle requires no submitted execution".into());
         }
-        self.refresh.idle();
         Ok(())
     }
 
@@ -1165,10 +1352,20 @@ impl RequestScheduler {
             plan.packed_token_capacity, plan.prefill_capacity());
         plan.requires_feedback || !matches!(plan.kind, GraphKind::Decode | GraphKind::Speculative)
             || self.capabilities.completion_inputs.iter().any(|(key, inputs)| *key == geometry && !inputs.is_empty())
-            || plan.lanes.iter().any(|lane| self.request(lane.request).is_ok_and(|request|
+            || self.is_copy_only_step(plan)
+            || plan.lanes.iter().enumerate().any(|(row, lane)| self.request(lane.request).is_ok_and(|request|
                 request.grammar_constrained || request.host_stops
                     || self.proposal_source == speculation::ProposalSource::Copy
-                    || self.decoded_history.is_some()))
+                    || (self.decoded_history.is_some()
+                        && plan.lane_kind(row) == GraphKind::Speculative
+                        && request.copy_allowed()
+                        && {
+                            let (avail, _) = self.request_copy_match_stats(
+                                lane.request,
+                                lane.tokens.saturating_sub(1),
+                            );
+                            self.mtp_copy_overlay_beneficial(request, avail)
+                        })))
             || !self.costs.is_fresh(cost::Key::from_step(plan))
             || plan.origin.is_probe()
     }
@@ -1195,12 +1392,16 @@ impl RequestScheduler {
     }
     pub fn stats(&self) -> SchedulerStats {
         let cache = self.cache.stats();
+        let mut active_requests = 0;
+        let mut request_pages = 0;
+        let mut reserved_pages = 0;
+        for request in self.slots.iter().filter_map(|slot| slot.request.as_ref()) {
+            active_requests += 1;
+            request_pages += request.private_pages.len();
+            reserved_pages += request.reserved_pages.len();
+        }
         SchedulerStats {
-            active_requests: self
-                .slots
-                .iter()
-                .filter(|slot| slot.request.is_some())
-                .count(),
+            active_requests,
             free_slots: self.free_slot_count(),
             retiring_slots: self.slots.iter().filter(|slot| slot.retiring).count(),
             free_pages: self.free_pages.len(),
@@ -1209,6 +1410,8 @@ impl RequestScheduler {
             snapshot_capacity: self.limits.snapshots as usize,
             cached_checkpoints: cache.published_checkpoints,
             cached_pages: cache.cached_pages,
+            request_pages: request_pages + cache.request_pinned_pages,
+            reserved_pages,
             inbound_waiting: if self.tickets.is_empty() {
                 0
             } else {
@@ -1596,6 +1799,7 @@ impl RequestScheduler {
         let AdmissionPlan { history, lookup } = plan;
         // Lookups count once per admitted request, not per attempt of a waiting one.
         let (hit, reused) = (lookup.checkpoint.is_some(), lookup.consumed_tokens);
+        let looked_up = if spec.prompt_logprobs { 0 } else { spec.prompt.len() as u64 };
         let page_tokens = self.capabilities.page_tokens as u64;
         if let Some(inbound) = &inbound {
             let consumed = inbound.consumed_tokens;
@@ -1623,8 +1827,9 @@ impl RequestScheduler {
         } else {
             None
         };
+        let request_pin = inbound.is_none();
         if let Some(id) = pinned {
-            self.cache.pin(id)?;
+            self.pin_prefix(id, request_pin)?;
         }
         let execution_limit = self.execution_limit(spec.prompt.len(), spec.max_new_tokens);
         let reserved_count = self.admission_pages(
@@ -1635,7 +1840,7 @@ impl RequestScheduler {
         );
         if reserved_count + (consumed / page_tokens) as usize > self.limits.pages as usize {
             if let Some(id) = pinned {
-                self.cache.unpin(id)?;
+                self.unpin_prefix(id, request_pin)?;
             }
             return Err(crate::Error::admission(
                 crate::AdmissionError::Context,
@@ -1657,7 +1862,7 @@ impl RequestScheduler {
             self.ensure_resources(reserved_count + ticket_pages, ticket_snapshots)
         } {
             if let Some(id) = pinned {
-                self.cache.unpin(id)?;
+                self.unpin_prefix(id, request_pin)?;
             }
             return Err(error);
         }
@@ -1724,6 +1929,14 @@ impl RequestScheduler {
         let demand_epoch = checkpoints.demand_epoch;
         if let Some(id) = lookup.checkpoint { self.cache.touch(id, demand_epoch)?; }
         let message_boundaries = spec.message_boundaries;
+        let sam = self
+            .decoded_history
+            .is_some()
+            .then(|| sam::PromptOutputSAM::new(&spec.prompt));
+        let copy_calibration = self
+            .decoded_history
+            .is_some()
+            .then(|| speculation::CopyCalibration::new(self.capabilities.completion_token_capacity));
         self.slots[slot].generation = generation;
         self.slots[slot].request = Some(LiveRequest {
             image_slot: None,
@@ -1755,6 +1968,8 @@ impl RequestScheduler {
             error_code: None,
             copy_proposal: None,
             decoded_sequence: Default::default(),
+            sam,
+            copy_calibration,
             history,
             tokens: spec.prompt,
             prefix,
@@ -1796,6 +2011,7 @@ impl RequestScheduler {
             ticket.role = ticket.role.max(role);
         }
         self.stats.cache_lookups += u64::from(!spec.prompt_logprobs);
+        self.stats.cache_lookup_tokens += looked_up;
         self.stats.cache_hits += u64::from(hit);
         self.stats.reused_tokens += reused;
         if inbound.is_none()
@@ -1868,7 +2084,7 @@ impl RequestScheduler {
         let shared_pages = self.cache.page_chain(id)?;
         for handle in ticket.waiters {
             self.request(handle)?;
-            self.cache.pin(id)?;
+            self.cache.pin_request(id)?;
             let request = self.request_mut(handle)?;
             request.prefix = Some(id);
             request.prefix_tokens = key.consumed_tokens;
@@ -2001,6 +2217,23 @@ impl RequestScheduler {
         self.free_pages.extend(update.reusable.pages);
         for snapshot in update.reusable.snapshots {
             self.release_snapshot(snapshot);
+        }
+    }
+
+    /// Pins `id` for an active request, or for a host admission ticket's parent.
+    fn pin_prefix(&mut self, id: CheckpointId, request: bool) -> Result<()> {
+        if request {
+            self.cache.pin_request(id)
+        } else {
+            self.cache.pin(id)
+        }
+    }
+
+    fn unpin_prefix(&mut self, id: CheckpointId, request: bool) -> Result<()> {
+        if request {
+            self.cache.unpin_request(id)
+        } else {
+            self.cache.unpin(id)
         }
     }
 
@@ -2372,10 +2605,18 @@ impl RequestScheduler {
             let mask = step.lanes.iter().fold(0, |mask, lane| mask | 1 << lane.request.slot);
             self.estimated_round_lengths(mask, step.batch_capacity, step.draft_tokens, step.token_capacity, step.packed_token_capacity, false)
         });
+        let copy_only_step = self.proposal_source == speculation::ProposalSource::Mtp
+            && self.costs.is_copy_only_step(step);
         let expected_tokens = std::array::from_fn(|slot| step.lanes.iter().enumerate()
             .find(|(_, lane)| lane.request.slot as usize == slot).map_or(0.0, |(row, lane)| {
                 if step.lane_kind(row) == GraphKind::Speculative {
-                    self.expected_speculative_tokens(self.request(lane.request).unwrap(), expected_lengths.as_ref().map_or(lane.tokens, |lengths| lengths[slot]))
+                    let request = self.request(lane.request).unwrap();
+                    let width = expected_lengths.as_ref().map_or(lane.tokens, |lengths| lengths[slot]);
+                    if copy_only_step {
+                        self.expected_copy_tokens(request, width)
+                    } else {
+                        self.expected_speculative_tokens(request, width)
+                    }
                 } else if matches!(step.lane_kind(row), GraphKind::Decode | GraphKind::Resume) { 1.0 }
                 else if step.lane_kind(row).is_prefill() { lane.tokens as f64 } else { 0.0 }
             }));
@@ -2652,10 +2893,14 @@ impl RequestScheduler {
         let step = submission.step;
         let now_ns = self.now_ns;
         let proposal_source = self.proposal_source;
+        let copy_only_step = proposal_source == speculation::ProposalSource::Mtp
+            && self.costs.is_copy_only_step(&step);
         // One population update per round: this path for host estimates, `observe_packed_forecasts` for GPU confidence.
         let gpu_confidence = self.gpu_confidence();
-        let host_population = proposal_source == speculation::ProposalSource::Mtp && !gpu_confidence;
-        let collect_calibration = confidence.is_some() && gpu_confidence;
+        let host_population = proposal_source == speculation::ProposalSource::Mtp
+            && !gpu_confidence
+            && !copy_only_step;
+        let collect_calibration = confidence.is_some() && gpu_confidence && !copy_only_step;
         let mut population = Vec::new();
         let mut calibration = Vec::new();
         let mut useful_tokens = [0u64; REQUEST_LANES];
@@ -2713,22 +2958,52 @@ impl RequestScheduler {
             {
                 let vector = record.vector.as_ref().unwrap();
                 let offered = vector.offered_drafts as usize;
+                let accepted = vector.accepted_drafts as usize;
+                let rejected = vector.emitted_count > vector.accepted_drafts;
                 let survival = survival.map(|rows| rows[lane.request.slot as usize].as_slice());
-                request.acceptance.observe(
-                    proposal_source,
-                    record.generated_tokens as u32,
-                    offered,
-                    vector.accepted_drafts as usize,
-                    vector.emitted_count > vector.accepted_drafts,
-                    survival,
-                );
-                // The population and GPU confidence calibration learn from the exact
-                // offered, determined prefix outcomes that update the request's profile.
-                if host_population || collect_calibration {
+                let copy_prefix = if copy_only_step {
+                    offered
+                } else {
+                    ((vector.copy_offered_mask.max(0) as u64).trailing_ones() as usize)
+                        .min(offered)
+                };
+                let copy_overlaid_mtp = !copy_only_step
+                    && proposal_source == speculation::ProposalSource::Mtp
+                    && copy_prefix > 0;
+                if !copy_overlaid_mtp {
+                    let observed_source = if copy_only_step {
+                        speculation::ProposalSource::Copy
+                    } else {
+                        proposal_source
+                    };
+                    request.acceptance.observe(
+                        observed_source,
+                        record.generated_tokens as u32,
+                        offered,
+                        accepted,
+                        rejected,
+                        survival,
+                    );
+                }
+                if let Some(copy_cal) = request.copy_calibration.as_mut() {
+                    if copy_prefix > 0 {
+                        copy_cal.observe_prefix(
+                            record.generated_tokens as u32,
+                            copy_prefix,
+                            accepted,
+                            rejected,
+                            survival,
+                        );
+                    }
+                }
+                // The population and GPU confidence calibration learn from neural MTP
+                // proposals; skip lanes whose MTP drafts were overwritten by host copy
+                // tokens so copy rejections never poison DSpark confidence calibration.
+                if !copy_overlaid_mtp && (host_population || collect_calibration) {
                     for (depth, realized) in speculation::observed_prefixes(
                         offered,
-                        vector.accepted_drafts as usize,
-                        vector.emitted_count > vector.accepted_drafts,
+                        accepted,
+                        rejected,
                         survival,
                     ) {
                         if host_population {
@@ -2845,6 +3120,9 @@ impl RequestScheduler {
                 if records[slot].status != 3 {
                     let request = self.slots[slot].request.as_mut().unwrap();
                     history.append(&mut request.decoded_sequence, event.token);
+                    if let Some(sam) = &mut request.sam {
+                        sam.push_token(event.token);
+                    }
                 }
             }
         }
@@ -2939,9 +3217,9 @@ impl RequestScheduler {
                 return Err("completed boundary copy was not GPU-ready".into());
             }
             self.record_publication(id);
-            self.cache.pin(id)?;
+            self.cache.pin_request(id)?;
             if let Some(parent) = self.request(handle)?.prefix {
-                self.cache.unpin(parent)?;
+                self.cache.unpin_request(parent)?;
             }
             let request = self.request_mut(handle)?;
             request
@@ -2959,8 +3237,8 @@ impl RequestScheduler {
             if let PublishResult::Existing { id, ready: true } = result
                 && matches!(capture.resume, RequestPhase::Snapshot | RequestPhase::Finishing)
             {
-                self.cache.pin(id)?;
-                if let Some(parent) = self.request(handle)?.prefix { self.cache.unpin(parent)?; }
+                self.cache.pin_request(id)?;
+                if let Some(parent) = self.request(handle)?.prefix { self.cache.unpin_request(parent)?; }
                 let snapshot = self.cache.checkpoint(id)?.snapshot();
                 let shared_pages = self.cache.page_chain(id)?;
                 let request = self.request_mut(handle)?;
@@ -3111,6 +3389,14 @@ impl RequestScheduler {
                 self.reused.push(self.cache.checkpoint(id)?.prefix());
             }
         }
+        // Release the request pin before the slot is emptied, so a failed release
+        // leaves the request inspectable instead of dropping it silently.
+        if let Some(prefix) = self.request(handle)?.prefix {
+            if !publish || self.request(handle)?.error_code.is_some() {
+                self.record_publication(prefix);
+            }
+            self.cache.unpin_request(prefix)?;
+        }
         let mut request = self.slots[handle.slot as usize].request.take().unwrap();
         if let Some(guard) = request.anchor_guard.take() { self.release_snapshot(guard); }
         let mut snapshot = request.terminal_snapshot;
@@ -3122,12 +3408,6 @@ impl RequestScheduler {
                 .private_pages
                 .drain(..publication.as_ref().unwrap().tail_pages.len());
             snapshot = None;
-        }
-        if let Some(prefix) = request.prefix {
-            if !publish || request.error_code.is_some() {
-                self.record_publication(prefix);
-            }
-            self.cache.unpin(prefix)?;
         }
         if request.preempted
             && let Some(

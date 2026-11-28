@@ -198,7 +198,15 @@ pub(crate) fn execution(
                 return Err(super::invalid("speculative graph lacks explicit proposal depth"));
             }
             graph.insert("verify_tokens".into(), width.into());
-            graph.insert("draft_source".into(), "MTP".into());
+            let draft_source = match graph.get("draft_source") {
+                None | Some(serde_json::Value::Null) => "MTP",
+                Some(serde_json::Value::String(s)) if s == "MTP" => "MTP",
+                Some(serde_json::Value::String(s)) if s == "COPY_DRAFT" => "COPY_DRAFT",
+                Some(serde_json::Value::Number(n)) if n.as_u64() == Some(1) => "MTP",
+                Some(serde_json::Value::Number(n)) if n.as_u64() == Some(2) => "COPY_DRAFT",
+                Some(_) => return Err(super::invalid("unsupported graph draft_source")),
+            };
+            graph.insert("draft_source".into(), draft_source.into());
         }
 
     }
@@ -1441,11 +1449,15 @@ mod tests {
             snapshot_spans: None,
             sizing: None,
         };
-        let input = serde_json::json!({"abi_version":6,"context":42,"device":0,"buffers":[{"name":"token","address":4128,"nbytes":4,"dtype":"int32","shape":[1],"strides":[1]}],"graphs":[{"name":"verify","kind":"speculative","handle":123,"token_capacity":3,"draft_tokens":2,"packed_token_capacity":3,"confidence_width":0}]});
+        let input = serde_json::json!({"abi_version":6,"context":42,"device":0,"buffers":[{"name":"token","address":4128,"nbytes":4,"dtype":"int32","shape":[1],"strides":[1]}],"graphs":[{"name":"verify","kind":"speculative","handle":123,"token_capacity":3,"draft_tokens":2,"packed_token_capacity":3,"confidence_width":0},{"name":"copy_verify","kind":"speculative","handle":124,"token_capacity":16,"draft_tokens":15,"draft_source":2,"packed_token_capacity":16,"confidence_width":0}]});
         let parsed = execution(&input, &[allocation]).unwrap();
         assert_eq!(parsed.buffers[0].reference.as_ref().unwrap().offset, 32);
         assert_eq!(parsed.graphs[0].draft_tokens, Some(2));
         assert_eq!(parsed.graphs[0].verify_tokens, Some(3));
+        assert_eq!(parsed.graphs[0].draft_source, super::super::wire::DraftSource::Mtp as i32);
+        assert_eq!(parsed.graphs[1].draft_tokens, Some(15));
+        assert_eq!(parsed.graphs[1].verify_tokens, Some(16));
+        assert_eq!(parsed.graphs[1].draft_source, super::super::wire::DraftSource::CopyDraft as i32);
     }
 }
 

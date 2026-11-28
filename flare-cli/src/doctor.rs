@@ -180,9 +180,12 @@ pub fn run(args: Doctor) -> Result<bool> {
 /// Enforce Linux PCIe TP>1 basic checks (NVIDIA driver params and IOMMU, without ACS) during
 /// `flare run` immediately after CUDA GPU initialization and before model memory allocation.
 ///
-/// Checks `/proc/driver/nvidia/params` and Linux IOMMU first so healthy hosts avoid loading NVML.
-/// Only when a check fails does it query NVML for pairwise NVLink P2P on the initialized PCI bus
-/// IDs, returning `Ok(())` when all pairs are linked by NVLink and an aborting error otherwise.
+/// Checks `/proc/driver/nvidia/params` and Linux IOMMU first so healthy hosts avoid loading NVML
+/// or CUDA. When a check fails, queries NVML for pairwise NVLink P2P (passing without warning on
+/// all-NVLink hosts), then falls back to probing CUDA `cuDeviceCanAccessPeer` across all pairs
+/// so patched open kernel modules that enable P2P without closed-driver `RegistryDwords` can run
+/// while still warning on missing `EnablePCIERelaxedOrderingMode`, `EnableResizableBar`, or
+/// translating IOMMU.
 #[cfg(target_os = "linux")]
 pub fn check_pcie_tp_after_gpu_init(pci_bus_ids: &[String]) -> std::result::Result<(), String> {
     if pci_bus_ids.len() <= 1 {
@@ -201,10 +204,19 @@ pub fn check_pcie_tp_after_gpu_init(pci_bus_ids: &[String]) -> std::result::Resu
     if failed.is_empty() {
         return Ok(());
     }
-    if all_pairs_nvlink_by_pci_bdfs(&gpu_bdfs) == Some(true) {
+    let nvlink = all_pairs_nvlink_by_pci_bdfs(&gpu_bdfs);
+    if nvlink == Some(true) {
         return Ok(());
     }
-    Err(format_run_check_error(&failed))
+    let cuda_p2p = all_pairs_cuda_p2p_by_pci_bdfs(&gpu_bdfs);
+    match resolve_run_check_outcome(&failed, nvlink, cuda_p2p) {
+        RunCheckOutcome::Pass => Ok(()),
+        RunCheckOutcome::Warn(warning) => {
+            eprintln!("{warning}");
+            Ok(())
+        }
+        RunCheckOutcome::Fail(error) => Err(error),
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -355,6 +367,65 @@ pub(crate) fn evaluate_run_basic_checks(
         .collect()
 }
 
+/// Outcome of `flare run`'s post-GPU-init PCIe TP>1 check after interconnect probes.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RunCheckOutcome {
+    Pass,
+    Warn(String),
+    Fail(String),
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_registry_dwords_check(check: &Check) -> bool {
+    check.id.starts_with("nvidia.registry_dwords.")
+}
+
+/// Format a non-fatal warning for `flare run` when CUDA P2P is verified active across all
+/// selected GPU pairs (e.g. via a patched NVIDIA open kernel module without `RegistryDwords`),
+/// while other PCIe tuning checks (`EnablePCIERelaxedOrderingMode`, `EnableResizableBar`, IOMMU)
+/// still failed.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn format_run_p2p_warning(remaining: &[&Check]) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "warning: CUDA P2P is enabled across all selected GPUs (cuDeviceCanAccessPeer=1); \
+         proceeding without RegistryDwords, but {} PCIe tuning {} failed:",
+        remaining.len(),
+        if remaining.len() == 1 { "check" } else { "checks" }
+    );
+    for check in remaining {
+        let _ = writeln!(out, "  - {}: {}", check.name, check.detail);
+    }
+    let _ = write!(out, "Run `flare doctor` for details and remediation.");
+    out
+}
+
+/// Decide how `flare run` should respond to failed basic PCIe TP>1 checks once interconnect
+/// probes (NVLink and CUDA `cuDeviceCanAccessPeer`) have completed.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn resolve_run_check_outcome(
+    failed: &[Check],
+    nvlink_all_pairs: Option<bool>,
+    cuda_p2p_all_pairs: Option<bool>,
+) -> RunCheckOutcome {
+    if failed.is_empty() || nvlink_all_pairs == Some(true) {
+        return RunCheckOutcome::Pass;
+    }
+    if cuda_p2p_all_pairs == Some(true) {
+        let remaining: Vec<&Check> = failed
+            .iter()
+            .filter(|check| !is_registry_dwords_check(check))
+            .collect();
+        if remaining.is_empty() {
+            return RunCheckOutcome::Pass;
+        }
+        return RunCheckOutcome::Warn(format_run_p2p_warning(&remaining));
+    }
+    RunCheckOutcome::Fail(format_run_check_error(failed))
+}
+
 /// Format the aborting error message for `flare run` when one or more basic PCIe TP>1 checks fail.
 pub(crate) fn format_run_check_error(failed: &[Check]) -> String {
     let mut out = String::new();
@@ -372,6 +443,63 @@ pub(crate) fn format_run_check_error(failed: &[Check]) -> String {
         "Run `flare doctor` for details and remediation, or pass `--bypass-performance-check` to override."
     );
     out
+}
+
+/// Check via CUDA (`libcuda.so.1`) whether every ordered pair of the given PCI bus IDs supports
+/// peer-to-peer access (`cuDeviceCanAccessPeer == 1`). Returns `None` when the CUDA driver
+/// cannot be loaded or queried.
+#[cfg(target_os = "linux")]
+fn all_pairs_cuda_p2p_by_pci_bdfs(gpu_bdfs: &[String]) -> Option<bool> {
+    use std::ffi::{CString, c_char, c_int, c_uint};
+
+    if gpu_bdfs.len() <= 1 {
+        return Some(false);
+    }
+    // SAFETY: Only the system CUDA driver library is loaded and kept alive for this call.
+    let library = unsafe { libloading::Library::new("libcuda.so.1") }.ok()?;
+    // SAFETY: Function signatures match cuda.h; output pointers are valid for each call.
+    unsafe {
+        let init = library
+            .get::<unsafe extern "C" fn(c_uint) -> c_int>(b"cuInit\0")
+            .ok()?;
+        let get_by_pci = library
+            .get::<unsafe extern "C" fn(*mut c_int, *const c_char) -> c_int>(
+                b"cuDeviceGetByPCIBusId\0",
+            )
+            .ok()?;
+        let can_access_peer = library
+            .get::<unsafe extern "C" fn(*mut c_int, c_int, c_int) -> c_int>(
+                b"cuDeviceCanAccessPeer\0",
+            )
+            .ok()?;
+        if init(0) != 0 {
+            return None;
+        }
+        let mut devices = Vec::with_capacity(gpu_bdfs.len());
+        for bdf in gpu_bdfs {
+            let c_bdf = CString::new(bdf.as_str()).ok()?;
+            let mut dev: c_int = -1;
+            if get_by_pci(&mut dev, c_bdf.as_ptr()) != 0 {
+                return None;
+            }
+            devices.push(dev);
+        }
+        for i in 0..devices.len() {
+            for j in (i + 1)..devices.len() {
+                let mut forward: c_int = 0;
+                let mut reverse: c_int = 0;
+                if can_access_peer(&mut forward, devices[i], devices[j]) != 0
+                    || can_access_peer(&mut reverse, devices[j], devices[i]) != 0
+                {
+                    return None;
+                }
+                if forward == 0 || reverse == 0 {
+                    return Some(false);
+                }
+            }
+        }
+        Some(true)
+    }
 }
 
 /// Check via NVML whether every pair of the given PCI bus IDs has NVLink P2P, short-circuiting on
@@ -1942,5 +2070,71 @@ RegistryDwords: "ForceP2P=0x01;RMForceP2PType=1;RMPcieP2PType=0"
         let json = serde_json::to_value(&report).unwrap();
         assert_eq!(json["ok"], false);
         assert_eq!(json["interconnect"], "pcie");
+    }
+
+    #[test]
+    fn cuda_p2p_fallback_passes_registry_dwords_and_warns_on_tuning_issues() {
+        let dir = tempfile::tempdir().unwrap();
+        let sysfs = dir.path();
+        let bdfs = vec!["0000:05:00.0".to_owned(), "0000:06:00.0".to_owned()];
+        for bdf in &bdfs {
+            fs::create_dir_all(sysfs.join("bus/pci/devices").join(bdf)).unwrap();
+        }
+        let params = dir.path().join("params");
+        let cmdline = dir.path().join("cmdline");
+        fs::write(&cmdline, "iommu=off\n").unwrap();
+
+        // Patched open module: RelaxedOrdering=1, ResizableBar=1, IOMMU off, empty RegistryDwords.
+        fs::write(
+            &params,
+            "EnablePCIERelaxedOrderingMode: 1\nEnableResizableBar: 1\nRegistryDwords: \"\"\n",
+        )
+        .unwrap();
+        let failed = evaluate_run_basic_checks(&bdfs, sysfs, &params, &cmdline);
+        assert_eq!(failed.len(), 4);
+        assert_eq!(
+            resolve_run_check_outcome(&failed, Some(false), Some(true)),
+            RunCheckOutcome::Pass
+        );
+        // Without CUDA P2P (or when CUDA cannot be probed), the check still fails.
+        for cuda_p2p in [Some(false), None] {
+            let RunCheckOutcome::Fail(err) =
+                resolve_run_check_outcome(&failed, Some(false), cuda_p2p)
+            else {
+                panic!("expected Fail for cuda_p2p={cuda_p2p:?}");
+            };
+            assert!(err.contains("ForceP2P"), "{err}");
+            assert!(err.contains("--bypass-performance-check"), "{err}");
+        }
+
+        // When CUDA P2P is active but RelaxedOrdering, ResizableBar, or IOMMU fail, emit a
+        // warning naming those tuning issues without failing on RegistryDwords.
+        let group_dir = sysfs.join("bus/pci/devices/0000:05:00.0/iommu_group");
+        fs::create_dir_all(&group_dir).unwrap();
+        fs::write(group_dir.join("type"), "DMA-FQ\n").unwrap();
+        fs::write(
+            &params,
+            "EnablePCIERelaxedOrderingMode: 0\nEnableResizableBar: 0\nRegistryDwords: \"\"\n",
+        )
+        .unwrap();
+        let failed_with_tuning = evaluate_run_basic_checks(&bdfs, sysfs, &params, &cmdline);
+        assert_eq!(failed_with_tuning.len(), 7);
+        let RunCheckOutcome::Warn(warning) =
+            resolve_run_check_outcome(&failed_with_tuning, Some(false), Some(true))
+        else {
+            panic!("expected Warn when CUDA P2P passes with remaining tuning issues");
+        };
+        assert!(warning.contains("cuDeviceCanAccessPeer=1"), "{warning}");
+        assert!(warning.contains("EnablePCIERelaxedOrderingMode"), "{warning}");
+        assert!(warning.contains("EnableResizableBar"), "{warning}");
+        assert!(warning.contains("IOMMU"), "{warning}");
+        assert!(!warning.contains("ForceP2P"), "{warning}");
+        assert!(warning.contains("flare doctor"), "{warning}");
+
+        // NVLink hosts still pass silently regardless of PCIe settings.
+        assert_eq!(
+            resolve_run_check_outcome(&failed_with_tuning, Some(true), Some(false)),
+            RunCheckOutcome::Pass
+        );
     }
 }

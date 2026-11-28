@@ -72,7 +72,11 @@ fn admission_and_completion_cover_configured_concurrency() {
         let step = scheduler.plan().unwrap();
         assert_eq!(step.kind, GraphKind::Init);
         assert_eq!(step.lanes.len(), active);
-        assert_eq!(step.batch_capacity, active.next_power_of_two());
+        let expected_batch = crate::execution::BATCH_CAPACITIES
+            .into_iter()
+            .find(|&batch| batch >= active)
+            .unwrap();
+        assert_eq!(step.batch_capacity, expected_batch);
         scheduler.commit(&step, Fence(1)).unwrap();
         let mut records = vec![CompletionRecord::default(); active.next_power_of_two()];
         for handle in &handles {
@@ -164,6 +168,7 @@ pub(crate) fn duration_graphs(active: usize) -> Vec<crate::execution::GraphDescr
             for tokens in 1..=if kind == GraphKind::Speculative { 8 } else { 1 } {
                 graphs.push(crate::execution::GraphDescriptor { tuned_bindings: vec![], confidence_width: 0,
                     draft_tokens: if kind == GraphKind::Speculative { tokens - 1 } else { 0 },
+                    draft_source: (kind == GraphKind::Speculative).then_some(super::speculation::ProposalSource::Mtp),
                     packed_token_capacity: if kind == GraphKind::Speculative { batch * tokens } else { 0 },
                     name: format!("{kind:?}-{batch}-{tokens}"),
                     kind,
@@ -183,7 +188,7 @@ pub(crate) fn duration_graphs(active: usize) -> Vec<crate::execution::GraphDescr
         (GraphKind::Vision, vec![8, 16, 256, 1024, 4096, 16384]),
     ] {
         for tokens in capacities {
-            graphs.push(crate::execution::GraphDescriptor { tuned_bindings: vec![], confidence_width: 0, draft_tokens: 0, packed_token_capacity: 0,
+            graphs.push(crate::execution::GraphDescriptor { tuned_bindings: vec![], confidence_width: 0, draft_tokens: 0, draft_source: None, packed_token_capacity: 0,
                 name: format!("{kind:?}-{tokens}"),
                 kind,
                 sampling_mode: crate::execution::SamplingMode::General,
@@ -882,6 +887,8 @@ fn terminal_checkpoint_full_prompt_hit_restores_and_resumes_without_prefill() {
         (stats.cache_lookups, stats.cache_hits, stats.reused_tokens),
         (3, 2, 128)
     );
+    // Three admitted 64-token prompts were looked up, whether or not they hit.
+    assert_eq!(stats.cache_lookup_tokens, 192);
     assert_eq!(
         (
             stats.active_requests,
@@ -1007,11 +1014,28 @@ fn branching_requests_own_distinct_tail_pages_and_terminal_snapshots() {
             Default::default(),
         )
         .unwrap();
-    let first = scheduler.request(first).unwrap();
-    let second = scheduler.request(second).unwrap();
-    assert_eq!(first.shared_pages, second.shared_pages);
-    assert_ne!(first.private_pages, second.private_pages);
-    assert!(first.terminal_snapshot.is_none() && second.terminal_snapshot.is_none());
+    let first_request = scheduler.request(first).unwrap();
+    let second_request = scheduler.request(second).unwrap();
+    assert_eq!(first_request.shared_pages, second_request.shared_pages);
+    assert!(!first_request.shared_pages.is_empty());
+    assert_ne!(first_request.private_pages, second_request.private_pages);
+    assert!(first_request.terminal_snapshot.is_none() && second_request.terminal_snapshot.is_none());
+    let (shared, private, reserved) = (
+        first_request.shared_pages.len(),
+        first_request.private_pages.len() + second_request.private_pages.len(),
+        first_request.reserved_pages.len() + second_request.reserved_pages.len(),
+    );
+    let stats = scheduler.stats();
+    assert_eq!(stats.request_pages, shared + private);
+    assert_eq!(stats.reserved_pages, reserved);
+    // Cancellation retires both requests: the shared page is counted once while
+    // both are live, and retirement releases the request pins before the slots
+    // empty, so both gauges drain.
+    scheduler.cancel(first).unwrap();
+    scheduler.cancel(second).unwrap();
+    let stats = scheduler.stats();
+    assert_eq!((stats.request_pages, stats.reserved_pages), (0, 0));
+    assert!(stats.cached_pages > 0);
 }
 
 #[test]
@@ -1988,6 +2012,140 @@ fn shared_drafts_learn_committed_outputs_without_prompt_backfill_or_slot_joining
     failed[0].error_code = 1;
     s.complete(Fence(8), &failed, Default::default()).unwrap();
     assert_eq!(s.history_proposal(&[1, 2, 3, 4], 7).1, 0);
+}
+
+#[test]
+fn request_sam_proposes_prompt_continuations_and_isolates_requests() {
+    let mut s = scheduler(2, 64, 4);
+    s.enable_history_drafts().unwrap();
+    s.enable_speculation(&[1, 2, 4, 8]).unwrap();
+    s.fixed_speculative_width(Some(8)).unwrap();
+
+    // Prompt A contains a copiable span [10..=100] and ends with [10, 20, 30, 40, 50]
+    // (prefill adds `60` -> 6-token match meeting DEFAULT_MIN_MATCH_LEN = 6).
+    let mut prompt_a: Vec<u32> = (500..565).collect();
+    prompt_a[10..20].copy_from_slice(&[10, 20, 30, 40, 50, 60, 70, 80, 90, 100]);
+    prompt_a[60..65].copy_from_slice(&[10, 20, 30, 40, 50]);
+    let mut spec_a = spec(65, 32);
+    spec_a.prompt = prompt_a;
+    let a = s.admit(spec_a).unwrap();
+
+    // Prompt B ends with [10, 20, 30, 40, 50] but never saw [60, 70, 80, 90, 100].
+    let mut prompt_b: Vec<u32> = (700..765).collect();
+    prompt_b[60..65].copy_from_slice(&[10, 20, 30, 40, 50]);
+    let mut spec_b = spec(65, 32);
+    spec_b.prompt = prompt_b;
+    let b = s.admit(spec_b).unwrap();
+
+    // Initialize both requests.
+    let step = s.plan().unwrap();
+    assert_eq!(step.kind, GraphKind::Init);
+    s.commit(&step, Fence(1)).unwrap();
+    let mut init_rec = vec![CompletionRecord::default(); 2];
+    for h in [a, b] {
+        init_rec[h.slot as usize] = CompletionRecord {
+            generation: h.generation as i64,
+            submission_sequence: 1,
+            token_id: -1,
+            status: 1,
+            ..Default::default()
+        };
+    }
+    s.complete(Fence(1), &init_rec, Default::default()).unwrap();
+
+    // Prefill A (emits first output token `60`) and B (emits first output token `60`).
+    let mut fence_id = 2u64;
+    while s.request(a).unwrap().phase != RequestPhase::Decode
+        || s.request(b).unwrap().phase != RequestPhase::Decode
+    {
+        let step = s.plan().unwrap();
+        s.commit(&step, Fence(fence_id)).unwrap();
+        let mut recs = vec![CompletionRecord::default(); 2];
+        for lane in &step.lanes {
+            let req = s.request(lane.request).unwrap();
+            let consumed = if step.kind.is_prefill() {
+                lane.start_position + lane.tokens as u64
+            } else {
+                req.consumed_tokens
+            };
+            let samples = step.kind.is_prefill() && consumed == req.prompt_tokens as u64;
+            recs[lane.request.slot as usize] = CompletionRecord {
+                generation: lane.request.generation as i64,
+                submission_sequence: fence_id as i64,
+                consumed_tokens: consumed as i64,
+                generated_tokens: if samples { 1 } else { req.generated_tokens as i64 },
+                token_id: if samples { 60 } else { -1 },
+                status: 1,
+                ..Default::default()
+            };
+        }
+        s.complete(Fence(fence_id), &recs, Default::default()).unwrap();
+        fence_id += 1;
+    }
+
+    // Request A matches [10, 20, 30, 40, 50, 60] directly in its own prompt with zero prior output matches.
+    let (ids_a, count_a) = s.request_history_proposal(a, 7);
+    assert_eq!(count_a, 7);
+    assert_eq!(&ids_a[..4], &[70, 80, 90, 100]);
+
+    // Shared cross-request history did NOT ingest prompt A, and Request B sees zero prompt leakage.
+    assert_eq!(s.history_proposal(&[10, 20, 30, 40, 50, 60], 7).1, 0);
+    assert_eq!(s.request_history_proposal(b, 7).1, 0);
+
+    // Output edits in Request A override its earlier prompt continuation on recency.
+    s.cancel(b).unwrap();
+    let step = s.plan().unwrap();
+    assert_eq!(step.kind, GraphKind::Speculative);
+    s.commit(&step, Fence(fence_id)).unwrap();
+    let mut comp = vec![CompletionRecord::default(); 2];
+    comp[a.slot as usize] = CompletionRecord {
+        generation: a.generation as i64,
+        submission_sequence: fence_id as i64,
+        consumed_tokens: 73,
+        generated_tokens: 9,
+        token_id: 60,
+        status: 1,
+        vector: Some(crate::execution::TokenVector {
+            emitted_count: 8,
+            offered_drafts: 7,
+            accepted_drafts: 7,
+            verification_width: 8,
+            tokens: vec![99, 98, 10, 20, 30, 40, 50, 60],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    s.complete(Fence(fence_id), &comp, Default::default()).unwrap();
+    fence_id += 1;
+    let (ids_after, count_after) = s.request_history_proposal(a, 7);
+    assert_eq!(count_after, 7);
+    assert_eq!(&ids_after[..2], &[99, 98]);
+
+    // A failed completion (status == 3) must not corrupt A's SAM state.
+    let before_out_len = s.request(a).unwrap().sam().unwrap().output_len();
+    let step = s.plan().unwrap();
+    s.commit(&step, Fence(fence_id)).unwrap();
+    let mut failed = vec![CompletionRecord::default(); 2];
+    failed[a.slot as usize] = CompletionRecord {
+        generation: a.generation as i64,
+        submission_sequence: fence_id as i64,
+        consumed_tokens: 73,
+        generated_tokens: 9,
+        token_id: -1,
+        status: 3,
+        error_code: 1,
+        vector: Some(crate::execution::TokenVector {
+            emitted_count: 0,
+            offered_drafts: 0,
+            accepted_drafts: 0,
+            verification_width: 8,
+            tokens: vec![-1; 8],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    s.complete(Fence(fence_id), &failed, Default::default()).unwrap();
+    assert_eq!(s.request(a).unwrap().sam().unwrap().output_len(), before_out_len);
 }
 
 #[test]
@@ -3425,11 +3583,16 @@ fn invalid_inbound_requests_reserve_nothing_and_planned_admission_matches_admit(
     assert_eq!(plan.resident_tokens(), 0);
     // Lookups count once per admitted request; the failed attempts above count none.
     assert_eq!(scheduler.stats().cache_lookups, 0);
+    assert_eq!(scheduler.stats().cache_lookup_tokens, 0);
     let admitted = scheduler
         .admit_planned(request.clone(), plan, None)
         .unwrap();
     assert!(admitted.ticket.is_none());
     assert_eq!(scheduler.stats().cache_lookups, 1);
+    assert_eq!(
+        scheduler.stats().cache_lookup_tokens,
+        request.prompt.len() as u64
+    );
     let live = scheduler.request(admitted.handle).unwrap();
     assert_eq!(live.phase, RequestPhase::Initialize);
     assert_eq!(live.consumed_tokens, 0);
@@ -3967,4 +4130,648 @@ fn state_slot_extent_uses_storage_geometry_independently_of_completion_capacity(
     let scheduler = RequestScheduler::new([0; 32], fixture.limits.clone(), capabilities).unwrap();
     assert_eq!(scheduler.execution_rows(), 1024);
     assert_eq!(scheduler.snapshot_slot(SnapshotId(3)).0, 1028);
+}
+
+#[test]
+fn intermediate_batch_capacities_select_tight_buckets_and_preserve_legacy_cores() {
+    // 1) Core with intermediate batch buckets (6, 12, 24) selects B=6 for C=5, B=12 for C=10,
+    //    and B=24 for C=20 across both ordinary decode and speculative rounds.
+    for (concurrency, expected_batch) in [(5usize, 6usize), (10, 12), (20, 24)] {
+        for speculative in [false, true] {
+            let mut s = scheduler(32, 512, 64);
+            if speculative {
+                s.enable_speculation(&[1, 8]).unwrap();
+                let shapes: Vec<_> = crate::execution::BATCH_CAPACITIES
+                    .into_iter()
+                    .filter(|&b| b <= 32)
+                    .flat_map(|b| [(b, 1), (b, 8)])
+                    .collect();
+                s.speculative_graphs(&shapes).unwrap();
+            }
+            for &batch in crate::execution::BATCH_CAPACITIES.iter().filter(|&&b| b <= 32) {
+                let ns = 6_000_000 + batch as u64 * 100_000;
+                s.costs.set_measured(&ScheduledStep {
+                    kind: GraphKind::Decode,
+                    batch_capacity: batch,
+                    token_capacity: 1,
+                    draft_tokens: 0,
+                    packed_token_capacity: 0,
+                    lanes: vec![],
+                    mixed: None,
+                    requires_feedback: false,
+                }, ns);
+                if speculative {
+                    for width in [1usize, 8] {
+                        s.costs.set_measured(&ScheduledStep {
+                            kind: GraphKind::Speculative,
+                            batch_capacity: batch,
+                            token_capacity: width,
+                            draft_tokens: width - 1,
+                            packed_token_capacity: batch * width,
+                            lanes: vec![],
+                            mixed: None,
+                            requires_feedback: false,
+                        }, ns + (width as u64 - 1) * 100_000);
+                    }
+                }
+            }
+            let handles: Vec<_> = (0..concurrency).map(|_| s.admit(spec(64, 32)).unwrap()).collect();
+            for h in &handles {
+                let r = s.request_mut(*h).unwrap();
+                r.phase = RequestPhase::Decode;
+                r.consumed_tokens = 64;
+                r.scheduled_consumed = 64;
+                r.generated_tokens = 1;
+            }
+            let step = s.plan().unwrap();
+            assert_eq!(
+                step.kind,
+                if speculative { GraphKind::Speculative } else { GraphKind::Decode }
+            );
+            assert_eq!(
+                step.batch_capacity, expected_batch,
+                "C={concurrency} speculative={speculative} selected B={} instead of B={expected_batch}",
+                step.batch_capacity
+            );
+            assert_eq!(step.lanes.len(), concurrency);
+        }
+    }
+
+    // 2) Legacy core with only power-of-two batch capacities (1, 2, 4, 8, 16, 32) validates
+    //    and schedules C=5 -> B=8, C=10 -> B=16, C=20 -> B=32 without requiring B=6/12/24.
+    for (concurrency, expected_legacy_batch) in [(5usize, 8usize), (10, 16), (20, 32)] {
+        let mut s = scheduler(32, 512, 64);
+        let legacy_graphs: Vec<_> = duration_graphs(32)
+            .into_iter()
+            .filter(|g| crate::execution::REQUIRED_BATCH_CAPACITIES.contains(&g.batch_capacity))
+            .collect();
+        s.measured_graph_durations(&legacy_graphs).unwrap();
+        s.enable_speculation(&[1, 8]).unwrap();
+        let legacy_shapes: Vec<_> = crate::execution::REQUIRED_BATCH_CAPACITIES
+            .into_iter()
+            .filter(|&b| b <= 32)
+            .flat_map(|b| [(b, 1), (b, 8)])
+            .collect();
+        s.speculative_graphs(&legacy_shapes).unwrap();
+        for &batch in crate::execution::REQUIRED_BATCH_CAPACITIES.iter().filter(|&&b| b <= 32) {
+            let ns = 6_000_000 + batch as u64 * 100_000;
+            for width in [1usize, 8] {
+                s.costs.set_measured(&ScheduledStep {
+                    kind: GraphKind::Speculative,
+                    batch_capacity: batch,
+                    token_capacity: width,
+                    draft_tokens: width - 1,
+                    packed_token_capacity: batch * width,
+                    lanes: vec![],
+                    mixed: None,
+                    requires_feedback: false,
+                }, ns + (width as u64 - 1) * 100_000);
+            }
+        }
+        let handles: Vec<_> = (0..concurrency).map(|_| s.admit(spec(64, 32)).unwrap()).collect();
+        for h in &handles {
+            let r = s.request_mut(*h).unwrap();
+            r.phase = RequestPhase::Decode;
+            r.consumed_tokens = 64;
+            r.scheduled_consumed = 64;
+            r.generated_tokens = 1;
+        }
+        let step = s.plan().unwrap();
+        assert_eq!(step.kind, GraphKind::Speculative);
+        assert_eq!(step.batch_capacity, expected_legacy_batch);
+        assert_eq!(step.lanes.len(), concurrency);
+    }
+}
+
+#[test]
+fn wide_copy_verify_selects_w24_on_long_sam_match_and_falls_back_to_mtp_otherwise() {
+    use crate::execution::{ExecutionTiming, PrefixAllocation, TokenVector};
+    use crate::scheduler::speculation::ProposalSource;
+
+    let mut limits = SchedulerLimits {
+        max_active: 4,
+        request_slots: 4,
+        max_sequence_tokens: 4096,
+        prefill_chunk_size: 512,
+        pages: 128,
+        snapshots: 16,
+    };
+    limits.request_slots = 4;
+    let mut capabilities = scheduler(4, 128, 16).capabilities.clone();
+    capabilities.completion_token_capacity = 24;
+    capabilities.vocabulary = 1024;
+    capabilities.speculative_allocations = vec![
+        (1, 0, 1, 1, PrefixAllocation::Host),
+        (2, 0, 1, 2, PrefixAllocation::Host),
+        (4, 0, 1, 4, PrefixAllocation::Host),
+        (1, 7, 8, 8, PrefixAllocation::Gpu),
+        (2, 7, 8, 16, PrefixAllocation::Gpu),
+        (4, 7, 8, 32, PrefixAllocation::Gpu),
+        (1, 15, 16, 16, PrefixAllocation::Host),
+        (1, 23, 24, 24, PrefixAllocation::Host),
+        (2, 15, 16, 32, PrefixAllocation::Host),
+        (4, 15, 16, 64, PrefixAllocation::Host),
+    ];
+
+    let mut graphs = duration_graphs(4);
+    graphs.retain(|g| g.kind != GraphKind::Speculative);
+    for batch in [1usize, 2, 4] {
+        graphs.push(crate::execution::GraphDescriptor {
+            tuned_bindings: vec![],
+            confidence_width: 0,
+            draft_tokens: 0,
+            draft_source: Some(ProposalSource::Mtp),
+            packed_token_capacity: batch,
+            name: format!("speculative{batch}x1"),
+            kind: GraphKind::Speculative,
+            sampling_mode: crate::execution::SamplingMode::General,
+            handle: 1,
+            batch_capacity: batch,
+            token_capacity: 1,
+            prefill_capacity: 0,
+            estimated_duration_ns: 5_000_000,
+            input_bindings: vec![],
+        });
+        graphs.push(crate::execution::GraphDescriptor {
+            tuned_bindings: vec![],
+            confidence_width: 7,
+            draft_tokens: 7,
+            draft_source: Some(ProposalSource::Mtp),
+            packed_token_capacity: batch * 8,
+            name: format!("packed-speculative{batch}x8"),
+            kind: GraphKind::Speculative,
+            sampling_mode: crate::execution::SamplingMode::General,
+            handle: 1,
+            batch_capacity: batch,
+            token_capacity: 8,
+            prefill_capacity: 0,
+            estimated_duration_ns: 6_000_000 + (batch as u64 - 1) * 1_000_000,
+            input_bindings: vec![],
+        });
+    }
+    for (batch, width, dur_ns) in [
+        (1usize, 16usize, 5_950_000u64),
+        (1, 24, 6_450_000),
+        (2, 16, 7_200_000),
+        (4, 16, 9_500_000),
+    ] {
+        graphs.push(crate::execution::GraphDescriptor {
+            tuned_bindings: vec![],
+            confidence_width: 0,
+            draft_tokens: width - 1,
+            draft_source: Some(ProposalSource::Copy),
+            packed_token_capacity: batch * width,
+            name: format!("copy-speculative{batch}x{width}"),
+            kind: GraphKind::Speculative,
+            sampling_mode: crate::execution::SamplingMode::General,
+            handle: 1,
+            batch_capacity: batch,
+            token_capacity: width,
+            prefill_capacity: 0,
+            estimated_duration_ns: dur_ns,
+            input_bindings: vec![],
+        });
+    }
+
+    let mut sched = RequestScheduler::new([0; 32], limits, capabilities).unwrap();
+    sched.enable_speculation(&[1, 8, 16, 24]).unwrap();
+    sched
+        .speculative_graphs(&[(1, 1), (1, 8), (1, 16), (1, 24), (2, 1), (2, 8), (2, 16), (4, 1), (4, 8), (4, 16)])
+        .unwrap();
+    sched.enable_history_drafts().unwrap();
+    sched.measured_graph_durations(&graphs).unwrap();
+
+    // Prompt contains a 32-token span [20..52] followed by a short non-matching tail [900..908].
+    let mut prompt: Vec<u32> = (20..52).collect();
+    prompt.extend(900..908);
+    let req_spec = RequestSpec {
+        prompt: prompt.clone(),
+        message_boundaries: vec![],
+        conditioning: vec![],
+        max_new_tokens: 256,
+        grammar_constrained: false,
+        host_stops: false,
+        prompt_logprobs: false,
+        growable_output: false,
+    };
+    let h = sched.admit(req_spec).unwrap();
+    let mut fence = 1u64;
+    // Advance through Init and Prefill to Decode (first generated token = 20, no >=6 match yet).
+    for _ in 0..4 {
+        let plan = sched.plan().unwrap();
+        if plan.kind == GraphKind::Speculative {
+            break;
+        }
+        sched.commit(&plan, Fence(fence)).unwrap();
+        let mut recs = vec![CompletionRecord::default(); 4];
+        let live = sched.request(h).unwrap();
+        let is_prefill = plan.kind.is_prefill();
+        let mut vec_rec = TokenVector {
+            emitted_count: i64::from(is_prefill),
+            verification_width: 1,
+            tokens: vec![-1; 24],
+            ..Default::default()
+        };
+        if is_prefill {
+            vec_rec.tokens[0] = 20;
+        }
+        recs[h.slot as usize] = CompletionRecord {
+            generation: h.generation as i64,
+            submission_sequence: fence as i64,
+            consumed_tokens: if is_prefill { prompt.len() as i64 } else { live.consumed_tokens as i64 },
+            generated_tokens: live.generated_tokens as i64 + i64::from(is_prefill),
+            token_id: if is_prefill { 20 } else { -1 },
+            status: 1,
+            vector: Some(vec_rec),
+            ..Default::default()
+        };
+        let mut timing = ExecutionTiming::default();
+        timing.gpu_ns[0] = Some(1_000_000);
+        sched.complete(Fence(fence), &recs, timing).unwrap();
+        fence += 1;
+    }
+
+    // Without a >=6-token SAM match, scheduler selects W=8 MTP (NOT W=16/24).
+    let mtp_plan = sched.plan().unwrap();
+    assert_eq!(mtp_plan.kind, GraphKind::Speculative);
+    assert_eq!((mtp_plan.batch_capacity, mtp_plan.token_capacity, mtp_plan.draft_tokens), (1, 8, 7));
+    assert!(!sched.is_copy_only_step(&mtp_plan));
+
+    // Complete that W=8 MTP round emitting tokens [21, 22, 23, 24, 25, 26] so tail ends with
+    // [20..=26] (match_len = 7 >= 6) and 25 continuation tokens [27..52] exist in PromptSAM!
+    sched.commit(&mtp_plan, Fence(fence)).unwrap();
+    let mut recs = vec![CompletionRecord::default(); 4];
+    let emitted_mtp = [21i64, 22, 23, 24, 25, 26];
+    let mut tokens_buf = vec![-1i64; 24];
+    tokens_buf[..emitted_mtp.len()].copy_from_slice(&emitted_mtp);
+    let live = sched.request(h).unwrap();
+    recs[h.slot as usize] = CompletionRecord {
+        generation: h.generation as i64,
+        submission_sequence: fence as i64,
+        consumed_tokens: live.consumed_tokens as i64 + emitted_mtp.len() as i64,
+        generated_tokens: live.generated_tokens as i64 + emitted_mtp.len() as i64,
+        token_id: *emitted_mtp.last().unwrap(),
+        status: 1,
+        vector: Some(TokenVector {
+            emitted_count: emitted_mtp.len() as i64,
+            offered_drafts: 7,
+            accepted_drafts: 5,
+            copy_offered_mask: 0,
+            model_reserved: -1,
+            draft_cache_consumed: 0,
+            verification_width: 8,
+            tokens: tokens_buf,
+        }),
+        ..Default::default()
+    };
+    let mut timing = ExecutionTiming::default();
+    timing.gpu_ns[0] = Some(6_000_000);
+    let conf = vec![vec![0.75f32; 23]; 1];
+    sched.complete_packed_round(Fence(fence), &recs, timing, &conf).unwrap();
+    fence += 1;
+
+    // Now PromptOutputSAM matches [20..=26] (match_len = 7 >= 6) with 23+ continuation tokens -> selects W=24 Copy!
+    let wide_plan = sched.plan().unwrap();
+    assert_eq!(wide_plan.kind, GraphKind::Speculative);
+    assert_eq!(
+        (wide_plan.batch_capacity, wide_plan.token_capacity, wide_plan.draft_tokens, wide_plan.packed_token_capacity),
+        (1, 24, 23, 24)
+    );
+    assert_eq!(wide_plan.lanes[0].tokens, 24);
+    assert!(sched.is_copy_only_step(&wide_plan));
+
+    // Complete W=24 Copy round without proposal_confidence sidecar and with full 23-bit copy_offered_mask.
+    let mtp_before = sched.request(h).unwrap().acceptance().curve(ProposalSource::Mtp, 7, false);
+    sched.commit(&wide_plan, Fence(fence)).unwrap();
+    let mut recs = vec![CompletionRecord::default(); 4];
+    let emitted_wide: Vec<i64> = (27..48).collect(); // 21 emitted tokens (20 accepted drafts + bonus)
+    let mut tokens_buf = vec![-1i64; 24];
+    tokens_buf[..emitted_wide.len()].copy_from_slice(&emitted_wide);
+    let live = sched.request(h).unwrap();
+    recs[h.slot as usize] = CompletionRecord {
+        generation: h.generation as i64,
+        submission_sequence: fence as i64,
+        consumed_tokens: live.consumed_tokens as i64 + emitted_wide.len() as i64,
+        generated_tokens: live.generated_tokens as i64 + emitted_wide.len() as i64,
+        token_id: *emitted_wide.last().unwrap(),
+        status: 1,
+        vector: Some(TokenVector {
+            emitted_count: emitted_wide.len() as i64,
+            offered_drafts: 23,
+            accepted_drafts: 20,
+            copy_offered_mask: (1i64 << 23) - 1, // 23-bit mask 0x7fffff
+            model_reserved: -1,
+            draft_cache_consumed: 0,
+            verification_width: 24,
+            tokens: tokens_buf,
+        }),
+        ..Default::default()
+    };
+    let mut wide_timing = ExecutionTiming::default();
+    wide_timing.gpu_ns[0] = Some(6_450_000);
+    sched.complete_with_survival(Fence(fence), &recs, wide_timing, None).unwrap();
+    fence += 1;
+
+    // MTP curve must remain untouched by the copy-only round.
+    let mtp_after = sched.request(h).unwrap().acceptance().curve(ProposalSource::Mtp, 7, false);
+    assert_eq!(mtp_before, mtp_after);
+
+    // Grammar-constrained request with the exact same long match must NEVER pick wide copy.
+    sched.cancel(h).unwrap();
+    let mut gram_prompt: Vec<u32> = (20..60).collect();
+    gram_prompt.extend(20..27); // Ends with [20..=26], 33 continuation tokens in PromptSAM.
+    let gram_h = sched
+        .admit(RequestSpec {
+            prompt: gram_prompt.clone(),
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 128,
+            grammar_constrained: true,
+            host_stops: false,
+            prompt_logprobs: false,
+            growable_output: false,
+        })
+        .unwrap();
+    for _ in 0..4 {
+        let plan = sched.plan().unwrap();
+        if plan.kind == GraphKind::Speculative {
+            assert_eq!(plan.token_capacity, 1);
+            assert!(!sched.is_copy_only_step(&plan));
+            break;
+        }
+        sched.commit(&plan, Fence(fence)).unwrap();
+        let mut recs = vec![CompletionRecord::default(); 4];
+        let live = sched.request(gram_h).unwrap();
+        let is_prefill = plan.kind.is_prefill();
+        let mut vec_rec = TokenVector {
+            emitted_count: i64::from(is_prefill),
+            verification_width: 1,
+            tokens: vec![-1; 24],
+            ..Default::default()
+        };
+        if is_prefill {
+            vec_rec.tokens[0] = 27;
+        }
+        recs[gram_h.slot as usize] = CompletionRecord {
+            generation: gram_h.generation as i64,
+            submission_sequence: fence as i64,
+            consumed_tokens: if is_prefill { gram_prompt.len() as i64 } else { live.consumed_tokens as i64 },
+            generated_tokens: live.generated_tokens as i64 + i64::from(is_prefill),
+            token_id: if is_prefill { 27 } else { -1 },
+            status: 1,
+            vector: Some(vec_rec),
+            ..Default::default()
+        };
+        let mut timing = ExecutionTiming::default();
+        timing.gpu_ns[0] = Some(1_000_000);
+        sched.complete(Fence(fence), &recs, timing).unwrap();
+        fence += 1;
+    }
+
+    // Two concurrent requests both with long SAM matches select 2x16 wide copy.
+    sched.cancel(gram_h).unwrap();
+    let mut prompt_a: Vec<u32> = (100..140).collect();
+    prompt_a.extend(100..107);
+    let mut prompt_b: Vec<u32> = (200..240).collect();
+    prompt_b.extend(200..207);
+    let ha = sched
+        .admit(RequestSpec {
+            prompt: prompt_a.clone(),
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 128,
+            grammar_constrained: false,
+            host_stops: false,
+            prompt_logprobs: false,
+            growable_output: false,
+        })
+        .unwrap();
+    let hb = sched
+        .admit(RequestSpec {
+            prompt: prompt_b.clone(),
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 128,
+            grammar_constrained: false,
+            host_stops: false,
+            prompt_logprobs: false,
+            growable_output: false,
+        })
+        .unwrap();
+    for _ in 0..8 {
+        let plan = sched.plan().unwrap();
+        if plan.kind == GraphKind::Speculative {
+            assert_eq!((plan.batch_capacity, plan.token_capacity, plan.packed_token_capacity), (2, 16, 32));
+            assert_eq!(plan.lanes.len(), 2);
+            assert!(sched.is_copy_only_step(&plan));
+            break;
+        }
+        sched.commit(&plan, Fence(fence)).unwrap();
+        let mut recs = vec![CompletionRecord::default(); 4];
+        for lane in &plan.lanes {
+            let live = sched.request(lane.request).unwrap();
+            let is_prefill = plan.kind.is_prefill();
+            let tok = if lane.request == ha { 107i64 } else { 207i64 };
+            let mut vec_rec = TokenVector {
+                emitted_count: i64::from(is_prefill),
+                verification_width: 1,
+                tokens: vec![-1; 24],
+                ..Default::default()
+            };
+            if is_prefill {
+                vec_rec.tokens[0] = tok;
+            }
+            recs[lane.request.slot as usize] = CompletionRecord {
+                generation: lane.request.generation as i64,
+                submission_sequence: fence as i64,
+                consumed_tokens: if is_prefill { live.prompt_tokens as i64 } else { live.consumed_tokens as i64 },
+                generated_tokens: live.generated_tokens as i64 + i64::from(is_prefill),
+                token_id: if is_prefill { tok } else { -1 },
+                status: 1,
+                vector: Some(vec_rec),
+                ..Default::default()
+            };
+        }
+        let mut timing = ExecutionTiming::default();
+        timing.gpu_ns[0] = Some(1_000_000);
+        sched.complete(Fence(fence), &recs, timing).unwrap();
+        fence += 1;
+    }
+
+    // Repeated rejections on wide copy drop calibrated copy survival so W=8 MTP wins again.
+    sched.cancel(hb).unwrap();
+    let mut bad_prompt: Vec<u32> = (300..360).collect();
+    bad_prompt.extend(300..307);
+    let bad_h = sched
+        .admit(RequestSpec {
+            prompt: bad_prompt.clone(),
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 128,
+            grammar_constrained: false,
+            host_stops: false,
+            prompt_logprobs: false,
+            growable_output: false,
+        })
+        .unwrap();
+    sched.cancel(ha).unwrap();
+    for _ in 0..4 {
+        let plan = sched.plan().unwrap();
+        if plan.kind == GraphKind::Speculative {
+            break;
+        }
+        sched.commit(&plan, Fence(fence)).unwrap();
+        let mut recs = vec![CompletionRecord::default(); 4];
+        let live = sched.request(bad_h).unwrap();
+        let is_prefill = plan.kind.is_prefill();
+        let mut vec_rec = TokenVector {
+            emitted_count: i64::from(is_prefill),
+            verification_width: 1,
+            tokens: vec![-1; 24],
+            ..Default::default()
+        };
+        if is_prefill {
+            vec_rec.tokens[0] = 307;
+        }
+        recs[bad_h.slot as usize] = CompletionRecord {
+            generation: bad_h.generation as i64,
+            submission_sequence: fence as i64,
+            consumed_tokens: if is_prefill { bad_prompt.len() as i64 } else { live.consumed_tokens as i64 },
+            generated_tokens: live.generated_tokens as i64 + i64::from(is_prefill),
+            token_id: if is_prefill { 307 } else { -1 },
+            status: 1,
+            vector: Some(vec_rec),
+            ..Default::default()
+        };
+        let mut timing = ExecutionTiming::default();
+        timing.gpu_ns[0] = Some(1_000_000);
+        sched.complete(Fence(fence), &recs, timing).unwrap();
+        fence += 1;
+    }
+    // Feed 5 consecutive 0-acceptance rejections on W=24 while keeping a matching suffix.
+    let mut fell_back_to_mtp = false;
+    for step_idx in 0..6 {
+        let plan = sched.plan().unwrap();
+        if !sched.is_copy_only_step(&plan) {
+            assert_eq!(plan.token_capacity, 8);
+            fell_back_to_mtp = true;
+            break;
+        }
+        sched.commit(&plan, Fence(fence)).unwrap();
+        let live = sched.request(bad_h).unwrap();
+        let next_tok = 308 + step_idx as i64;
+        let mut tokens_buf = vec![-1i64; 24];
+        tokens_buf[0] = next_tok;
+        let mut recs = vec![CompletionRecord::default(); 4];
+        recs[bad_h.slot as usize] = CompletionRecord {
+            generation: bad_h.generation as i64,
+            submission_sequence: fence as i64,
+            consumed_tokens: live.consumed_tokens as i64 + 1,
+            generated_tokens: live.generated_tokens as i64 + 1,
+            token_id: next_tok,
+            status: 1,
+            vector: Some(TokenVector {
+                emitted_count: 1,
+                offered_drafts: plan.lanes[0].tokens as i64 - 1,
+                accepted_drafts: 0,
+                copy_offered_mask: (1i64 << (plan.lanes[0].tokens - 1)) - 1,
+                model_reserved: -1,
+                draft_cache_consumed: 0,
+                verification_width: plan.token_capacity as i64,
+                tokens: tokens_buf,
+            }),
+            ..Default::default()
+        };
+        let mut timing = ExecutionTiming::default();
+        timing.gpu_ns[0] = Some(6_450_000);
+        sched.complete_with_survival(Fence(fence), &recs, timing, None).unwrap();
+        fence += 1;
+    }
+    assert!(fell_back_to_mtp, "calibrated copy rejection must fall back to W=8 MTP");
+}
+
+#[test]
+fn history_drafts_preserves_pipelining_when_no_lane_matches_and_blocks_four_gram_mtp_overrides() {
+    let mut s = scheduler(1, 64, 4);
+    s.enable_history_drafts().unwrap();
+    s.enable_speculation(&[1, 2, 4, 8]).unwrap();
+    s.fixed_speculative_width(Some(8)).unwrap();
+    let geometric = s.forecasts.population.clone();
+
+    // Request A has unique non-repeating prompt tokens; no SAM or shared match exists.
+    let mut spec_a = spec(65, 32);
+    spec_a.prompt = (1000..1065).collect();
+    let a = s.admit(spec_a).unwrap();
+    init(&mut s, 1);
+    let prefill = s.plan().unwrap();
+    s.commit(&prefill, Fence(2)).unwrap();
+    s.complete(Fence(2), &records(a, 2, 65, 1, 10, 1), Default::default()).unwrap();
+    retain_prompt(&mut s, 3);
+
+    // No SAM or shared match -> 2-deep GPU pipelining MUST remain enabled!
+    let step1 = s.plan().unwrap();
+    assert_eq!(step1.kind, GraphKind::Speculative);
+    assert!(
+        !step1.requires_feedback,
+        "history_drafts must not kill 2-deep pipelining when no lane has a qualifying match"
+    );
+    s.commit(&step1, Fence(4)).unwrap();
+    // Second step can be pipelined immediately while Fence(4) is in flight!
+    let step2 = s.plan().expect("2-deep pipelining must allow a second speculative step in flight");
+    assert_eq!(step2.kind, GraphKind::Speculative);
+    assert!(!step2.requires_feedback);
+
+    // Complete Fence(4) with a 4-gram output [10, 11, 12, 13, 90, 91] and a copy-overlaid
+    // mask to verify calibration protection.
+    let mut comp4 = vector_records(a, 4, 70, 6, &[11, 12, 13, 90, 91], 8, 1);
+    comp4[a.slot as usize].vector.as_mut().unwrap().accepted_drafts = 4;
+    comp4[a.slot as usize].vector.as_mut().unwrap().copy_offered_mask = 0x7f;
+    s.complete(Fence(4), &comp4, Default::default()).unwrap();
+    // Copy-overlaid MTP round must update copy_calibration, NOT MTP acceptance or population.
+    assert_eq!(s.request(a).unwrap().acceptance.rounds(), 0);
+    assert_eq!(s.forecasts.population, geometric);
+    assert!(s.request(a).unwrap().copy_calibration.as_ref().unwrap().has_observations());
+
+    // Cancel A and admit B ending with the 4-gram [10, 11, 12] + prefill token 13.
+    s.cancel(a).unwrap();
+    let mut spec_b = spec(65, 32);
+    let mut prompt_b: Vec<u32> = (2000..2065).collect();
+    prompt_b[62..65].copy_from_slice(&[10, 11, 12]);
+    spec_b.prompt = prompt_b;
+    let b = s.admit(spec_b).unwrap();
+    init(&mut s, 5);
+    let prefill_b = s.plan().unwrap();
+    s.commit(&prefill_b, Fence(6)).unwrap();
+    s.complete(Fence(6), &records(b, 6, 65, 1, 13, 1), Default::default()).unwrap();
+    retain_prompt(&mut s, 7);
+
+    // Shared 4-gram [10, 11, 12, 13] exists in raw history_proposal, but MUST NOT
+    // override ProposalSource::Mtp or force synchronous feedback!
+    assert_eq!(s.history_proposal(&[10, 11, 12, 13], 7).1, 2);
+    assert_eq!(s.request_history_proposal(b, 7).1, 0);
+    assert_eq!(s.request_mtp_history_proposal(b, 7).1, 0);
+    let step_b = s.plan().unwrap();
+    assert!(!step_b.requires_feedback);
+
+    // Now verify that a qualifying 6-token SAM match DOES require feedback, and that
+    // repeated copy rejections suppress MTP copy overlay and restore pipelining.
+    s.cancel(b).unwrap();
+    let mut spec_c = spec(65, 32);
+    let mut prompt_c: Vec<u32> = (3000..3065).collect();
+    prompt_c[10..20].copy_from_slice(&[10, 20, 30, 40, 50, 60, 70, 80, 90, 100]);
+    prompt_c[60..65].copy_from_slice(&[10, 20, 30, 40, 50]);
+    spec_c.prompt = prompt_c;
+    let c = s.admit(spec_c).unwrap();
+    init(&mut s, 8);
+    let prefill_c = s.plan().unwrap();
+    s.commit(&prefill_c, Fence(9)).unwrap();
+    s.complete(Fence(9), &records(c, 9, 65, 1, 60, 1), Default::default()).unwrap();
+    retain_prompt(&mut s, 10);
+
+    assert_eq!(s.request_mtp_history_proposal(c, 7).1, 7);
+    let step_c = s.plan().unwrap();
+    assert!(
+        step_c.requires_feedback,
+        "a qualifying SAM match must require feedback so copy_consumed stays aligned"
+    );
 }

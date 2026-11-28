@@ -86,6 +86,7 @@ pub(super) struct Candidate {
     pub prefill_slot: Option<usize>,
     pub work: usize,
     pub duration_ns: u64,
+    pub expected: f64,
     pub rate: ValueRate,
     pub feedback: bool,
     pub host_lengths: Option<[usize; REQUEST_LANES]>,
@@ -132,17 +133,47 @@ impl RequestScheduler {
         let right = physical(larger);
         if smaller.kind != larger.kind || smaller.mask != larger.mask
             || smaller.prefill_slot != larger.prefill_slot
-            || left == right || left.iter().zip(right).any(|(a, b)| *a > b) {
+            || left == right {
             return false;
         }
         if smaller.kind == GraphKind::Speculative {
+            let gpu_smaller = self.gpu_prefix_allocation(
+                smaller.batch, smaller.draft_tokens, smaller.capacity, smaller.packed_token_capacity,
+            );
+            if gpu_smaller
+                && smaller.batch < larger.batch
+                && smaller.capacity == larger.capacity
+                && smaller.draft_tokens == larger.draft_tokens
+                && smaller.packed_token_capacity != 0
+                && larger.packed_token_capacity != 0
+                && self.gpu_prefix_allocation(
+                    larger.batch, larger.draft_tokens, larger.capacity, larger.packed_token_capacity,
+                )
+            {
+                let long = long();
+                let needed = long.iter().sum::<usize>().min(larger.packed_token_capacity);
+                if smaller.packed_token_capacity >= needed {
+                    return true;
+                }
+                if left.iter().zip(right).any(|(a, b)| *a > b) {
+                    return false;
+                }
+                let short = short();
+                if smaller.packed_token_capacity != larger.packed_token_capacity
+                    && short.iter().sum::<usize>() > smaller.packed_token_capacity { return false; }
+                return short == long;
+            }
+            if left.iter().zip(right).any(|(a, b)| *a > b) {
+                return false;
+            }
             let short = short();
             let long = long();
-            let gpu = self.gpu_prefix_allocation(smaller.batch, smaller.draft_tokens, smaller.capacity,
-                smaller.packed_token_capacity);
-            if gpu && smaller.packed_token_capacity != larger.packed_token_capacity
+            if gpu_smaller && smaller.packed_token_capacity != larger.packed_token_capacity
                 && short.iter().sum::<usize>() > smaller.packed_token_capacity { return false; }
             return short == long;
+        }
+        if left.iter().zip(right).any(|(a, b)| *a > b) {
+            return false;
         }
         if smaller.kind.is_prefill() {
             return smaller.work == larger.work;
@@ -186,6 +217,40 @@ impl RequestScheduler {
                     dominated[index] = peers.iter().any(|&other| self.dominates_padding_with(
                         &candidates[other], &candidates[index], || length(other), || length(index)));
                 }
+            }
+            // Reject padded GPU-allocated ragged speculative batch capacities when a strictly
+            // tighter prepared batch fits the active cohort with at least as much usable target
+            // token capacity (even when ragged token grids differ across batch buckets, such as
+            // B=4 vs B=6/8).
+            for (index, candidate) in candidates.iter().enumerate() {
+                if dominated[index]
+                    || candidate.kind != GraphKind::Speculative
+                    || candidate.packed_token_capacity == 0
+                    || !self.gpu_prefix_allocation(
+                        candidate.batch,
+                        candidate.draft_tokens,
+                        candidate.capacity,
+                        candidate.packed_token_capacity,
+                    )
+                {
+                    continue;
+                }
+                let lanes = candidate.mask.count_ones() as usize;
+                let needed = length(index).iter().sum::<usize>().min(candidate.packed_token_capacity);
+                dominated[index] = candidates.iter().any(|other| {
+                    other.kind == GraphKind::Speculative
+                        && other.batch >= lanes
+                        && other.batch < candidate.batch
+                        && other.capacity == candidate.capacity
+                        && other.draft_tokens == candidate.draft_tokens
+                        && other.packed_token_capacity >= needed
+                        && self.gpu_prefix_allocation(
+                            other.batch,
+                            other.draft_tokens,
+                            other.capacity,
+                            other.packed_token_capacity,
+                        )
+                });
             }
             dominated
         };
@@ -350,6 +415,37 @@ impl RequestScheduler {
         end.saturating_sub(start)
     }
 
+    /// Smallest registered catalog capacity that achieves the maximum single-step
+    /// prefill work through `cut`, respecting atomic spans and terminal completion.
+    /// Unmeasured pure prefill graphs only participate in cold discovery at this
+    /// capacity so smaller unmeasured shapes do not preempt larger fitting graphs.
+    fn natural_fit_prefill_capacity(
+        &self,
+        request: &LiveRequest,
+        catalog: &[usize],
+        cut: Option<usize>,
+    ) -> Option<usize> {
+        let terminal_only = self.prefill_requires_terminal_completion(request, cut);
+        let mut best: Option<(usize, usize)> = None;
+        for &capacity in catalog {
+            let work = self.prefill_work_through(request, capacity, cut);
+            if work == 0 {
+                continue;
+            }
+            let resolved = self.resolve_prefill_kind(request, capacity, work, cut);
+            if terminal_only && resolved == GraphKind::Prefill {
+                continue;
+            }
+            if self.costs.duration(resolved, 1, capacity).is_none() {
+                continue;
+            }
+            if best.is_none_or(|(_, best_work)| work > best_work) {
+                best = Some((capacity, work));
+            }
+        }
+        best.map(|(capacity, _)| capacity)
+    }
+
     pub fn submission_window_available(&self, duration_ns: u64) -> bool {
         self.submissions.len() < 2
             && !self.submissions.values().any(|s| s.requires_feedback)
@@ -473,9 +569,11 @@ impl RequestScheduler {
             }
         };
         if r.consumed_tokens < r.prompt_tokens as u64 {
+            let catalog = self.prefill_catalog(r.prefill_kind());
             let cut = self.estimated_checkpoint_cut(r);
             let terminal_only = self.prefill_requires_terminal_completion(r, cut);
-            for &capacity in self.prefill_catalog(r.prefill_kind()) {
+            let mut natural_fit = None;
+            for &capacity in catalog {
                 let work = self.prefill_work_through(r, capacity, cut);
                 if work == 0 {
                     continue;
@@ -485,6 +583,13 @@ impl RequestScheduler {
                     continue;
                 }
                 if let Some(ns) = self.costs.duration(kind, 1, capacity) {
+                    if ns == 0
+                        && *natural_fit
+                            .get_or_insert_with(|| self.natural_fit_prefill_capacity(r, catalog, cut))
+                            != Some(capacity)
+                    {
+                        continue;
+                    }
                     consider(
                         ns,
                         value.prefill(
@@ -510,7 +615,8 @@ impl RequestScheduler {
                         consider(ns, value.decode(1.0, ns as f64 / 1e6));
                     }
                 } else {
-                    for &width in &self.speculative_catalog[batch.ilog2() as usize] {
+                    let Some(batch_idx) = crate::execution::batch_capacity_index(batch) else { continue; };
+                    for &width in &self.speculative_catalog[batch_idx] {
                         if let Some(ns) = self.speculative_duration(r, batch, width)
                         {
                             let curve = curve.get_or_insert_with(|| self.powered_curve(r, false));
@@ -735,10 +841,17 @@ impl RequestScheduler {
                     let work = self.prefill_work_through(request, extent, cut);
                     if work == 0
                         || (!mixed
-                            && matches!(following, GraphKind::Prefill | GraphKind::TerminalPrefill)
-                            && (self.resolve_prefill_kind(request, extent, work, cut) != following
-                                || (following == GraphKind::Prefill
-                                    && self.prefill_requires_terminal_completion(request, cut))))
+                            && ((matches!(following, GraphKind::Prefill | GraphKind::TerminalPrefill)
+                                && (self.resolve_prefill_kind(request, extent, work, cut)
+                                    != following
+                                    || (following == GraphKind::Prefill
+                                        && self.prefill_requires_terminal_completion(request, cut))))
+                                || (ns == 0
+                                    && self.natural_fit_prefill_capacity(
+                                        request,
+                                        self.prefill_catalog(request.prefill_kind()),
+                                        cut,
+                                    ) != Some(extent))))
                     {
                         continue;
                     }
@@ -806,8 +919,10 @@ impl RequestScheduler {
             if self.speculative_widths.is_empty() {
                 consider(GraphKind::Decode, batch, 1, 0);
             } else {
-                for &width in &self.speculative_catalog[batch.ilog2() as usize] {
-                    consider(GraphKind::Speculative, batch, width, 0);
+                if let Some(batch_idx) = crate::execution::batch_capacity_index(batch) {
+                    for &width in &self.speculative_catalog[batch_idx] {
+                        consider(GraphKind::Speculative, batch, width, 0);
+                    }
                 }
             }
         }
@@ -910,14 +1025,15 @@ impl RequestScheduler {
                 let cut = self.estimated_checkpoint_cut(r);
                 let work = self.prefill_work_through(r, capacity, cut);
                 let resolved = self.resolve_prefill_kind(r, capacity, work, cut);
-                // Explore larger graphs only when they can consume additional tokens.
+                // Restrict unmeasured pure prefill discovery to the natural-fit capacity
+                // so smaller unmeasured shapes do not preempt larger fitting graphs and
+                // larger padded shapes that consume no additional tokens are skipped.
                 if work == 0
                     || resolved != kind
                     || (kind == GraphKind::Prefill
                         && self.prefill_requires_terminal_completion(r, cut))
-                    || (duration_ns == 0 && catalog.iter()
-                        .take_while(|&&smaller| smaller < capacity)
-                        .any(|&smaller| self.prefill_work_through(r, smaller, cut) == work))
+                    || (duration_ns == 0
+                        && self.natural_fit_prefill_capacity(r, catalog, cut) != Some(capacity))
                 {
                     continue;
                 }
@@ -967,6 +1083,21 @@ impl RequestScheduler {
                 age_price,
             )
             .unwrap_or_else(|| (selected, ValueRate::new(duration_ns, expected, age_price)));
+        let expected = if duration_ns == 0 || kind.is_prefill() {
+            expected
+        } else {
+            bits(selected)
+                .map(|slot| {
+                    self.lane_value(
+                        self.slots[slot].request.as_ref().unwrap(),
+                        kind,
+                        capacity,
+                        0,
+                        values[slot],
+                    )
+                })
+                .sum()
+        };
         output.push(Candidate { host_lengths: None, draft_tokens: drafts, packed_token_capacity: packed,
             kind,
             mask: selected,
@@ -986,6 +1117,7 @@ impl RequestScheduler {
                 0
             },
             duration_ns,
+            expected,
             rate,
             feedback,
         });
@@ -1045,10 +1177,12 @@ impl RequestScheduler {
                     .take_while(|b| *b <= self.limits.max_active.next_power_of_two())
                 {
                     if kind == GraphKind::Speculative {
-                        for &capacity in &self.speculative_catalog[batch.ilog2() as usize] {
-                            self.add_candidate(
-                                output, kind, batch, capacity, mask, values, age_price,
-                            );
+                        if let Some(batch_idx) = crate::execution::batch_capacity_index(batch) {
+                            for &capacity in &self.speculative_catalog[batch_idx] {
+                                self.add_candidate(
+                                    output, kind, batch, capacity, mask, values, age_price,
+                                );
+                            }
                         }
                     } else {
                         self.add_candidate(output, kind, batch, 1, mask, values, age_price);
@@ -1134,9 +1268,22 @@ impl RequestScheduler {
                     .filter(|(s, _)| mask & (1 << s) != 0)
                     .map(|(_, v)| v)
                     .sum::<f64>();
+                let mut refresh_expected = decoders[..count]
+                    .iter()
+                    .filter(|(s, _)| mask & (1 << s) != 0)
+                    .map(|&(slot, _)| {
+                        let r = self.slots[slot].request.as_ref().unwrap();
+                        if optimistic {
+                            values[slot].decode(self.optimistic_tokens(r, self.speculative_tokens(r, width)), 0.0)
+                        } else {
+                            self.lane_value(r, decode, width, 0, values[slot])
+                        }
+                    })
+                    .sum::<f64>();
                 if let Some((slot, value)) = prompt {
                     mask |= 1 << slot;
                     expected += value;
+                    refresh_expected += value;
                 }
                 if mask == 0 {
                     continue;
@@ -1150,6 +1297,7 @@ impl RequestScheduler {
                     prefill_slot: prompt.map(|(s, _)| s),
                     work: 0,
                     duration_ns,
+                    expected: refresh_expected,
                     rate: ValueRate::new(duration_ns, expected, age_price),
                     feedback: true,
                 });
@@ -1167,14 +1315,14 @@ impl RequestScheduler {
         let mut candidates = self.candidates.borrow_mut();
         self.candidates(&mut candidates, &values, age_price);
         let ordinary_count = self.prune_padding(&mut candidates);
-        let compare = |a: &Candidate, b: &Candidate| {
+        let compare_by = |a: &Candidate, b: &Candidate, a_rate: ValueRate, b_rate: ValueRate| {
             let last = |c: &Candidate| {
                 bits(c.mask)
                     .map(|s| self.slots[s].request.as_ref().unwrap().last_use.0 as u128)
                     .sum::<u128>()
             };
-            a.rate
-                .compare(b.rate)
+            a_rate
+                .compare(b_rate)
                 .then(a.mask.count_ones().cmp(&b.mask.count_ones()))
                 .then(last(b).cmp(&last(a)))
                 .then(b.batch.cmp(&a.batch))
@@ -1186,6 +1334,13 @@ impl RequestScheduler {
                 .then(b.prefill_capacity.cmp(&a.prefill_capacity))
                 .then(b.mask.cmp(&a.mask))
         };
+        let compare = |a: &Candidate, b: &Candidate| compare_by(a, b, a.rate, b.rate);
+        let compare_refresh = |a: &Candidate, b: &Candidate| compare_by(
+            a,
+            b,
+            ValueRate::new(0, a.expected, age_price),
+            ValueRate::new(0, b.expected, age_price),
+        );
         let ordinary = *candidates[..ordinary_count].iter().max_by(|a, b| compare(a, b))?;
         if ordinary.rate.duration_ns == 0 {
             return self.available_plan(ordinary, &values, age_price, log_scale, PlanOrigin::Discovery);
@@ -1194,7 +1349,7 @@ impl RequestScheduler {
             let mut targets: Vec<_> = self.costs.stale_keys().filter(|key| *key != ordinary.cost_key())
                 .map(|key| (self.costs.refresh_order(key), key)).collect();
             targets.sort_by_key(|(order, _)| *order);
-            let mut best: Option<(u64, cost::Key, Candidate)> = None;
+            let mut best: Option<((bool, u64), cost::Key, Candidate)> = None;
             let mut choices = Vec::new();
             for (order, target) in targets {
                 if best.is_some_and(|(best_order, _, _)| best_order < order) { break; }
@@ -1216,8 +1371,8 @@ impl RequestScheduler {
                     }
                     true
                 }));
-                if let Some(candidate) = choices.iter().copied().max_by(compare) {
-                    if best.is_none_or(|(_, _, previous)| compare(&candidate, &previous).is_gt()) {
+                if let Some(candidate) = choices.iter().copied().max_by(compare_refresh) {
+                    if best.is_none_or(|(_, _, previous)| compare_refresh(&candidate, &previous).is_gt()) {
                         best = Some((order, target, candidate));
                     }
                 }
@@ -1311,13 +1466,16 @@ impl RequestScheduler {
         let slot = request.handle.slot as usize;
         let kind = if mixed { GraphKind::Prefill } else { candidate.kind };
         let mut expected = self.lane_value_for_tokens(request, kind, work, duration_ns, values[slot]);
+        let mut refresh_expected = expected;
         if mixed {
             let decode = if self.speculative_widths.is_empty() { GraphKind::Decode } else { GraphKind::Speculative };
-            expected += bits(candidate.mask & !(1 << slot)).map(|slot| {
-                self.lane_value(self.slots[slot].request.as_ref().unwrap(), decode,
-                    candidate.capacity, duration_ns, values[slot])
-            }).sum::<f64>();
+            for slot in bits(candidate.mask & !(1 << slot)) {
+                let r = self.slots[slot].request.as_ref().unwrap();
+                expected += self.lane_value(r, decode, candidate.capacity, duration_ns, values[slot]);
+                refresh_expected += self.lane_value(r, decode, candidate.capacity, 0, values[slot]);
+            }
         }
+        candidate.expected = refresh_expected;
         candidate.rate = ValueRate::new(
             duration_ns,
             expected,

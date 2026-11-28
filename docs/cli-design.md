@@ -170,7 +170,7 @@ defaulting to `~/.config/flare/orbit.toml` and
 `~/.config/flare/orbit/controller.key`. `flare orbit run` takes the serving
 flags of `flare run` and applies them to every rank; `--host`, `--port`,
 `--served-model-name`, `--scheduler-policy`, `--scheduler-terminal-value`,
-`--scheduler-terminal-age-price`, and `--api-key-file` apply to rank zero. `--api-key-file` names a file rank zero must be able to read; Orbit does
+`--scheduler-terminal-age-price`, `--api-key-file`, and `--enable-per-request-metrics` apply to rank zero. `--api-key-file` names a file rank zero must be able to read; Orbit does
 not upload it. Core inputs are Hugging Face repositories
 `ORG/NAME[@REVISION]`, controller-local files, or `NODE:/absolute/path` on a
 paired node. Orbit downloads repository cores on a candidate node and
@@ -464,6 +464,7 @@ explicit flags take precedence.
 | `--joint-tuning` | Jointly select DeepSeek V4.1 QKV projection, query normalization, and query expansion plans by timing complete prepared layers across every prefill, decode, packed verification, and draft shape. Requires MXFP8 query normalization and autotuning enabled. Command line only. | off |
 | `--shard-hyperconnections` | Partition Qwen3.8 Flash target and MTP hyperconnection bottlenecks across TP ranks and all-reduce BF16 gate logits before sigmoid. Requires TP2 or TP4. Command line only; changing it requires re-export. | off (replicated) |
 | `--row-shard-prefill` | Replace eligible tensor-parallel prefill all-reduces with reduce-scatters into each rank's contiguous row shard, run row-local residual mixing on that shard, and gather normalized branch inputs back to full rows. Preparation requires multi-host RoCE (proxy ABI 11 or later) or single-host PCIe `DmaAllReduce` row-shard surfaces and a tensor-parallel size declared in the recipe's `row_shard_prefill_world_sizes`; SM103 and `--joint-tuning` are refused, and layers or capacities whose row count or row-shard capacity do not fit keep the full-row all-reduce path. Command line only; changing it requires re-export. | off |
+| `--row-shard-attention` | Request recipe-declared row-sharded prefill attention alongside `--row-shard-prefill`: Ignition validates `--row-shard-prefill`, checks that the recipe declares `row_shard_prefill_world_sizes` and `replicated_attention_bytes`, adds that per-rank replicated weight charge to `weights_bytes` before sizing KV pages and GPUs, and records `row_shard_attention` in `PreparationManifest` (`SCOPE_DEPLOYMENT`) and `reproduction_args`. Core Ignition implements only this planning, CLI, and metadata plumbing; execution (loading replicated attention projections and gathering KV projections instead of attention inputs and outputs) lives in external recipes. Measured only on single-host SM120 PCIe (`DeepSeek-V4.1-Flash` TP4 export and native `flare run`; single-GPU SM120 real-checkpoint parity matched partitioned attention within `0.25%` relative RMS and `0.9999966` cosine); SM121, multi-host RoCE, SM103, and other recipes are unqualified (see `docs/TODO.txt`). Command line only; changing it requires re-export from live weights (`--reuse-weights` rejects the added replicated weight views). | off |
 | `--lock-gpu-clocks` | Lock each tuning GPU at its maximum supported graphics frequency during b12x and Inductor autotuning, then reset driver clock defaults. Frozen warmup, capture, and serving remain unlocked. Requires root or noninteractive sudo access to `nvidia-smi`. Command line only; inactive with `--autotune-effort off`. | off |
 | `--compile-workers N` | CPU compiler process budget per host, divided among local preparation ranks and bounded by available RAM and device memory. Applies to b12x kernel compilation and complete-forward compilation. Overrides `[preparation] compile_workers`. | Automatic |
 | `--tuning-gpus LIST` | Local kernel-tuning GPUs. Start with the serving GPU list, then append complete replicas of that TP group on matching hardware. Serving TP size stays fixed. Command line only; cannot be combined with multi-host `--ranks`. | Serving GPUs |
@@ -733,6 +734,7 @@ Help exits with status 0; usage errors go to stderr with status 2. Its options a
 | `--port N` | Listener port | `[server] port`, otherwise `8000` |
 | `--served-model-name ALIAS` | Replace the core's serving aliases with this nonblank alias | Core aliases |
 | `--api-key-file PATH` | File containing the serving API key; an empty file disables authentication | `[server] api_key`, otherwise no authentication |
+| `--enable-per-request-metrics` | Add vLLM's per-request `metrics` timing object to OpenAI Chat, Completions, and Responses output; see [per-request metrics](api.md#per-request-metrics) | `[server] per_request_metrics`, otherwise off |
 | `--max-concurrency N` | Reduce concurrency within captured batch capacities | Model/default configuration, otherwise core default |
 | `--kv-cache-limit concurrency\|context\|memory` | Bound shared KV history by prepared context times selected concurrency, one prepared context, or available memory | `memory` |
 | `--memory-limit LIMIT` | Per-GPU occupied size (`30G`), free-memory reserve (`-30G`, including `-0G`), or fraction of total memory (`0.8`) | `[memory] reserve`, otherwise core serving reserve |
@@ -1314,7 +1316,7 @@ An absent default file supplies no overrides; an explicitly selected missing
 file or an invalid runtime setting is an error. Help does not read the file.
 
 Native `flare run` applies `[server] host`, `port`, `api_key`, `thinking_token_budget`,
-and `scheduler_checkpoint_extra_work_fraction`,
+`scheduler_checkpoint_extra_work_fraction`, and `per_request_metrics`,
 `[memory] reserve`, `[defaults] max_concurrency`, `[models.<name>] max_concurrency`, all `[prefix_cache]`
 settings, and `[paths] prefix_cache`. Prepared-model acquisition and cache commands
 use `[paths] core_cache`. Flags override these defaults, including explicit
@@ -1345,6 +1347,7 @@ port = 8000
 api_key = ""                      # Empty: no authentication.
 # thinking_token_budget = 1536    # Optional default reasoning-token cap.
 # scheduler_checkpoint_extra_work_fraction = 0.05  # Fraction of productive work for extra captures.
+# per_request_metrics = false     # Add vLLM's per-request `metrics` to OpenAI output.
 
 [defaults]
 model = "qwen3.8-flash"

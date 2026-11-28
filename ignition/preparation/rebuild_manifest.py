@@ -291,6 +291,8 @@ def reproduction_arguments(model, plan, *, compiled_forwards, multi_host=False):
                     args.extend(['--markov-head-quantization', s.markov_head_quantization])
                 if s.vocabulary_parallel_sampling:
                     args.append('--vocabulary-parallel-sampling')
+                if getattr(s, 'copy_verify_shapes', ()):
+                    args.extend(['--copy-verify-shapes', ','.join(f'{b}x{w}' for b, w in s.copy_verify_shapes)])
     if plan.online_mxfp8:
         args.append('--online-mxfp8')
         if plan.online_mxfp8_scope:
@@ -305,6 +307,8 @@ def reproduction_arguments(model, plan, *, compiled_forwards, multi_host=False):
         args.append('--shard-hyperconnections')
     if plan.row_shard_prefill:
         args.append('--row-shard-prefill')
+    if plan.row_shard_attention:
+        args.append('--row-shard-attention')
     if plan.joint_tuning:
         args.append('--joint-tuning')
     if not plan.stream_overlap and plan.recipe.stream_overlap:
@@ -389,6 +393,7 @@ def from_plan(model, plan, *, compiled_forwards, multi_host=False):
     add('reserve_bytes', SCOPE_DEPLOYMENT, int(plan.reserve_bytes))
     add('roce_chain', SCOPE_DEPLOYMENT, bool(plan.roce_chain))
     add('roce_ring', SCOPE_DEPLOYMENT, bool(plan.roce_ring))
+    add('row_shard_attention', SCOPE_DEPLOYMENT, bool(plan.row_shard_attention))
     add('row_shard_prefill', SCOPE_DEPLOYMENT, bool(plan.row_shard_prefill))
     add('shard_hyperconnections', SCOPE_DEPLOYMENT, bool(plan.shard_hyperconnections))
     add('stream_overlap', SCOPE_DEPLOYMENT, bool(plan.stream_overlap))
@@ -425,6 +430,8 @@ def from_plan(model, plan, *, compiled_forwards, multi_host=False):
 
         # Deployment-local speculative options.
         add('speculation.adaptive', SCOPE_DEPLOYMENT, bool(s.adaptive))
+        if getattr(s, 'copy_verify_shapes', ()):
+            add('speculation.copy_verify_shapes', SCOPE_DEPLOYMENT, [f'{b}x{w}' for b, w in s.copy_verify_shapes])
         if s.draft_prefix_selection:
             add('speculation.draft_prefix_selection', SCOPE_DEPLOYMENT, s.draft_prefix_selection)
         add('speculation.draft_tokens', SCOPE_DEPLOYMENT, int(s.draft_tokens))

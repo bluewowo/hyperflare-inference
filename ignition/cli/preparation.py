@@ -8,7 +8,7 @@ import os
 from dataclasses import dataclass, replace
 
 from ignition import planning
-from ignition.declaration import Speculation
+from ignition.declaration import Speculation, parse_copy_verify_shapes
 from ignition.errors import FetchError, UsageError
 from ignition.registry import ResolvedModel, resolve
 
@@ -52,7 +52,7 @@ def derive(configuration: Configuration, model: ResolvedModel, host: Host, *, gp
            image_concurrency: int | None = None, mla_compute_mode: str | None = None,
            lock_gpu_clocks: bool = False, native_dense_activations: bool = False,
            joint_tuning: bool = False, shard_hyperconnections: bool = False,
-           row_shard_prefill: bool = False,
+           row_shard_prefill: bool = False, row_shard_attention: bool = False,
            force_moe_decode_a16: bool | None = None) -> planning.Plan:
     """Select GPUs and estimate memory for one checkpoint from the configuration and command-line intent."""
     workers = compiler_workers(configuration, compile_workers)
@@ -65,7 +65,8 @@ def derive(configuration: Configuration, model: ResolvedModel, host: Host, *, gp
         image_concurrency=image_capacity_setting(configuration, model, image_concurrency,
                                                  language_model_only=language_model_only),
         online_mxfp8=online_mxfp8, online_mxfp8_scope=online_mxfp8_scope, language_model_only=language_model_only,
-        mla_compute_mode=mla_compute_mode, row_shard_prefill=row_shard_prefill)
+        mla_compute_mode=mla_compute_mode, row_shard_prefill=row_shard_prefill,
+        row_shard_attention=row_shard_attention)
     result = replace(result, compile_workers=workers, hub_cache=configuration.directory("hub_cache"),
                      autotune_effort=tuning_effort(configuration, autotune_effort),
                      force_moe_decode_a16=configuration.get("preparation.force_moe_decode_a16", force_moe_decode_a16).value,
@@ -167,7 +168,8 @@ def speculation(args, model: ResolvedModel, configuration: Configuration | None 
         ("--draft-body-quantization", getattr(args, "draft_body_quantization", None)),
         ("--draft-head-quantization", getattr(args, "draft_head_quantization", None)),
         ("--markov-head-quantization", getattr(args, "markov_head_quantization", None)),
-        ("--vocabulary-parallel-sampling", getattr(args, "vocabulary_parallel_sampling", False) or None)) if value is not None]
+        ("--vocabulary-parallel-sampling", getattr(args, "vocabulary_parallel_sampling", False) or None),
+        ("--copy-verify-shapes", getattr(args, "copy_verify_shapes", None))) if value is not None]
     if explicit_graph_budget:
         given.append("--speculative-graph-budget")
     if default is None:
@@ -207,16 +209,27 @@ def speculation(args, model: ResolvedModel, configuration: Configuration | None 
     draft_head = getattr(args, "draft_head_quantization", None)
     draft_body = getattr(args, "draft_body_quantization", None)
     markov_head = getattr(args, "markov_head_quantization", None)
+    copy_verify_flag = getattr(args, "copy_verify_shapes", None)
+    try:
+        copy_verify_shapes = parse_copy_verify_shapes(copy_verify_flag)
+    except ValueError as error:
+        raise UsageError(str(error)) from error
     if (draft_head or markov_head) and drafts < 1:
         raise UsageError("draft head quantization requires positive learned draft depth")
     if draft_body and drafts < 1:
         raise UsageError("draft body quantization requires positive learned draft depth")
-    return Speculation(drafts, adaptive, token_capacity=capacity, packed_verification=packed,
-                       mtp_only=args.mtp_only,
-                       draft_prefix_selection=prefix_selection, graph_budget=budget,
-                       draft_head_quantization=draft_head, draft_body_quantization=draft_body,
-                       markov_head_quantization=markov_head,
-                       vocabulary_parallel_sampling=getattr(args, "vocabulary_parallel_sampling", False), method=method)
+    if copy_verify_shapes and (drafts < 1 or not packed):
+        raise UsageError("--copy-verify-shapes requires packed learned speculation with positive draft depth")
+    try:
+        return Speculation(drafts, adaptive, token_capacity=capacity, packed_verification=packed,
+                           mtp_only=args.mtp_only,
+                           draft_prefix_selection=prefix_selection, graph_budget=budget,
+                           draft_head_quantization=draft_head, draft_body_quantization=draft_body,
+                           markov_head_quantization=markov_head,
+                           vocabulary_parallel_sampling=getattr(args, "vocabulary_parallel_sampling", False),
+                           method=method, copy_verify_shapes=copy_verify_shapes)
+    except ValueError as error:
+        raise UsageError(str(error)) from error
 
 
 def fetch(model: ResolvedModel, hub_cache, *, progress_bars: bool = True) -> str:

@@ -9,7 +9,7 @@
 use crate::{
     Result,
     execution::{
-        BATCH_CAPACITIES, ExecutionManifest, GraphKind, SamplingMode,
+        BATCH_CAPACITIES, ExecutionManifest, GraphKind, REQUIRED_BATCH_CAPACITIES, SamplingMode,
     },
     model::ModelConfig,
     scheduler::speculation,
@@ -91,9 +91,13 @@ fn validate_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<
         }
     }
     for graph in &manifest.graphs {
+        let copy_only_graph = graph.kind == GraphKind::Speculative
+            && graph.token_capacity > 1
+            && graph.draft_source == Some(speculation::ProposalSource::Copy);
         if matches!(graph.kind, GraphKind::Speculative | GraphKind::Mixed)
             && graph.token_capacity > 1
             && (config.history_drafts
+                || copy_only_graph
                 || config.speculative_proposal_source == speculation::ProposalSource::Copy)
         {
             use super::contract::ValueSource::*;
@@ -113,6 +117,15 @@ fn validate_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<
             {
                 return Err(
                     "copied proposals require prepared token, generation, cursor, and mask inputs"
+                        .into(),
+                );
+            }
+            if copy_only_graph
+                && (graph.confidence_width != 0
+                    || inputs.iter().any(|input| input.source == SpeculativePrefixLimit))
+            {
+                return Err(
+                    "copy-only speculative graphs cannot declare GPU confidence or prefix limits"
                         .into(),
                 );
             }
@@ -139,7 +152,7 @@ fn validate_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<
         if kind == GraphKind::Decode && !config.speculative_widths.is_empty() {
             continue;
         }
-        for batch in batches(config) {
+        for batch in required_batches(config) {
             select(config, manifest, kind, batch, 1, 0, SamplingMode::General)?;
         }
     }
@@ -164,7 +177,7 @@ fn validate_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<
         )?;
     }
     if !config.speculative_widths.is_empty() {
-        for batch in batches(config) {
+        for batch in required_batches(config) {
             if !manifest.graphs.iter().any(|graph| graph.kind == GraphKind::Speculative
                 && graph.batch_capacity == batch && graph.token_capacity == 1) {
                 return Err(format!("prepared model lacks width-one speculative graph for batch {batch}").into());
@@ -185,6 +198,12 @@ fn speculative_shape(config: &ModelConfig, batch: usize, tokens: usize) -> bool 
         && (tokens == 1 || (batch * tokens <= config.speculative_token_capacity && config
             .speculative_fixed_width
             .is_none_or(|width| width == tokens)))
+}
+
+fn required_batches(config: &ModelConfig) -> impl Iterator<Item = usize> {
+    REQUIRED_BATCH_CAPACITIES
+        .into_iter()
+        .filter(|batch| *batch <= config.limits.max_active.next_power_of_two())
 }
 
 fn batches(config: &ModelConfig) -> impl Iterator<Item = usize> {

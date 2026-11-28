@@ -396,13 +396,17 @@ impl Inputs {
             && frame.config.speculative_proposal_source
                 == crate::scheduler::speculation::ProposalSource::Mtp
         {
+            let copy_only_step = frame.scheduler.is_copy_only_step(frame.step);
             for (row, lane) in frame.step.lanes.iter().enumerate() {
                 let live = frame.scheduler.request(lane.request)?;
                 if frame.step.lane_kind(row) == GraphKind::Speculative && live.copy_allowed() {
-                    history_proposals[row] = Some(frame.scheduler.history_proposal(
-                        live.tokens(),
-                        lane.tokens.saturating_sub(1),
-                    ));
+                    let max_drafts = lane.tokens.saturating_sub(1);
+                    let proposal = if copy_only_step {
+                        frame.scheduler.request_history_proposal(lane.request, max_drafts)
+                    } else {
+                        frame.scheduler.request_mtp_history_proposal(lane.request, max_drafts)
+                    };
+                    history_proposals[row] = Some(proposal);
                 }
             }
         }

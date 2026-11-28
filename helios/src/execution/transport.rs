@@ -4,7 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-use std::{marker::PhantomData, rc::Rc, time::Instant};
+use std::{
+    collections::HashMap,
+    marker::PhantomData,
+    rc::Rc,
+    sync::{Once, OnceLock},
+    time::Instant,
+};
 
 use crate::{
     Error, ExecutionError, Failure, Result, Shutdown,
@@ -18,18 +24,21 @@ use super::{ExecutionManifest, GraphKind, DEFAULT_COMPLETION_TOKEN_CAPACITY, REQ
 /// `sched_yield` loop. On Linux aarch64 cores with FEAT_WFxT (HWCAP2_WFXT, e.g. the Cortex-X925/A725
 /// cores of GB10), the copy stream writes each frame's fence to a mapped host word right after
 /// the frame's `transferred` event, and [`GraphExecutor::park`] waits in WFET with the exclusive
-/// monitor armed on that word. The event query in [`GraphExecutor::poll`] stays the only
-/// completion signal; the word can only end a park early, best effort (it relies on the GPU's
-/// write to the coherent mapped word clearing the monitor). `PARK_LIMIT_US` is the longest
-/// intentional wait per park; scheduling can add to it.
+/// monitor armed on that word. On x86_64, [`GraphExecutor::park`] uses runtime-detected WAITPKG
+/// (`UMONITOR`/`UMWAIT` in C0.1) when supported and falls back to a bounded `PAUSE` spin loop
+/// over the same mapped host word. The event query in [`GraphExecutor::poll`] stays the only
+/// completion signal; the word can only end a wait early, best effort.
 struct CompletionWake {
     word: PinnedHost,
     device: usize,
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-mod host_wait {
-    use std::sync::OnceLock;
+pub(super) mod host_wait {
+    use std::sync::{
+        OnceLock,
+        atomic::{AtomicU32, AtomicU64, Ordering},
+    };
 
     const HWCAP2_WFXT: libc::c_ulong = 1 << 31;
 
@@ -37,6 +46,10 @@ mod host_wait {
         static AVAILABLE: OnceLock<bool> = OnceLock::new();
         // SAFETY: getauxval reads the process auxiliary vector and has no preconditions.
         *AVAILABLE.get_or_init(|| unsafe { libc::getauxval(libc::AT_HWCAP2) } & HWCAP2_WFXT != 0)
+    }
+
+    pub(super) fn mode_label() -> &'static str {
+        "WFET"
     }
 
     pub(super) fn ticks() -> u64 {
@@ -76,13 +89,326 @@ mod host_wait {
             );
         }
     }
+
+    /// Wait up to `limit_us` microseconds for `word` to differ from `old`.
+    /// Returns `true` if `word` changed, `false` on timeout or spurious wake without change.
+    ///
+    /// # Safety
+    /// `word` must point to a live, 4-byte aligned u32 in coherent memory.
+    pub(super) unsafe fn wait_u32_change(word: *const u32, old: u32, limit_us: u64) -> bool {
+        let deadline = ticks() + frequency() * limit_us / 1_000_000;
+        // SAFETY: Caller guarantees `word` is live, aligned, and coherent; WFxT is checked by caller.
+        unsafe { wait_change(word, old, deadline) };
+        // SAFETY: Same live, aligned word.
+        unsafe { AtomicU32::from_ptr(word as *mut u32) }.load(Ordering::Acquire) != old
+    }
+
+    /// Wait up to `limit_us` microseconds for either `*word != old` or `epoch >= target_epoch`.
+    ///
+    /// # Safety
+    /// `word` must point to a live, 4-byte aligned u32 in coherent memory, and WFxT must be available.
+    pub(super) unsafe fn wait_u32_or_epoch(
+        word: *const u32,
+        old: u32,
+        epoch: &AtomicU64,
+        target_epoch: u64,
+        limit_us: u64,
+    ) -> bool {
+        // SAFETY: Caller guarantees `word` is live, aligned, and coherent.
+        let atomic = unsafe { AtomicU32::from_ptr(word as *mut u32) };
+        if atomic.load(Ordering::Acquire) != old || epoch.load(Ordering::Acquire) >= target_epoch {
+            return true;
+        }
+        // WFET monitors one cache line; keep the slice bounded so newly published steps wake promptly.
+        let slice_us = limit_us.min(10);
+        let deadline = ticks() + frequency() * slice_us / 1_000_000;
+        // SAFETY: As above; WFxT checked by caller.
+        unsafe { wait_change(word, old, deadline) };
+        atomic.load(Ordering::Acquire) != old || epoch.load(Ordering::Acquire) >= target_epoch
+    }
+
+    /// Wait up to `limit_us` microseconds for an `AtomicU64` to differ from `old`.
+    pub(in crate::execution) fn wait_u64_change(word: &AtomicU64, old: u64, limit_us: u64) -> bool {
+        if !available() {
+            std::hint::spin_loop();
+            return word.load(Ordering::Acquire) != old;
+        }
+        let deadline = ticks() + frequency() * limit_us / 1_000_000;
+        let ptr = word.as_ptr() as *const u64;
+        // SAFETY: `word` is a live, 8-byte aligned AtomicU64 in coherent host memory and WFxT is available.
+        unsafe {
+            std::arch::asm!(
+                "sevl",
+                "wfe",
+                "ldxr {tmp}, [{word}]",
+                "eor {tmp}, {tmp}, {old}",
+                "cbnz {tmp}, 2f",
+                ".inst 0xd5031009", // wfet x9
+                "2:",
+                word = in(reg) ptr,
+                old = in(reg) old,
+                tmp = out(reg) _,
+                in("x9") deadline,
+                options(nostack),
+            );
+        }
+        word.load(Ordering::Acquire) != old
+    }
 }
 
-/// Longest intentional wait per park. The GPU's wake-word write may end it early; anything that
-/// cannot touch the word (a peer's socket message, a new request, a deadline check) waits for the
-/// deadline, GB10's ~100-130 us WFE event stream, or a spurious wake, whichever comes first.
+#[cfg(target_arch = "x86_64")]
+pub(super) mod host_wait {
+    use std::{
+        sync::{
+            OnceLock,
+            atomic::{AtomicU32, AtomicU64, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+
+    const WAITPKG_ECX_BIT: u32 = 1 << 5;
+    /// C0.1 state for UMWAIT: shallow power-saving state with sub-microsecond store wakeup.
+    const UMWAIT_C01: u32 = 1;
+    /// Bounded PAUSE spin window when hardware WAITPKG is unavailable.
+    const PAUSE_SPIN_US: u64 = 25;
+    /// Iterations between monotonic clock checks inside the PAUSE spin loop.
+    const CLOCK_CHECK_STRIDE: u32 = 32;
+
+    pub(super) fn available() -> bool {
+        true
+    }
+
+    pub(super) fn waitpkg_available() -> bool {
+        static AVAILABLE: OnceLock<bool> = OnceLock::new();
+        *AVAILABLE.get_or_init(|| {
+            let max_leaf = core::arch::x86_64::__cpuid(0).eax;
+            if max_leaf < 7 {
+                return false;
+            }
+            (core::arch::x86_64::__cpuid_count(7, 0).ecx & WAITPKG_ECX_BIT) != 0
+        })
+    }
+
+    pub(super) fn mode_label() -> &'static str {
+        if waitpkg_available() {
+            "UMONITOR/UMWAIT"
+        } else {
+            "PAUSE spin"
+        }
+    }
+
+    fn tsc_ticks_per_us() -> u64 {
+        static TICKS_PER_US: OnceLock<u64> = OnceLock::new();
+        *TICKS_PER_US.get_or_init(|| {
+            let start_instant = Instant::now();
+            // SAFETY: RDTSC is always available on x86_64.
+            let start_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+            let target = Duration::from_micros(200);
+            while start_instant.elapsed() < target {
+                core::hint::spin_loop();
+            }
+            let elapsed_ns = start_instant.elapsed().as_nanos().max(1) as u64;
+            let end_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+            let delta = end_tsc.saturating_sub(start_tsc);
+            ((delta as u128 * 1_000) / elapsed_ns as u128).max(1) as u64
+        })
+    }
+
+    /// Arm UMONITOR on `word`, re-check its 32-bit value against `old`, and execute UMWAIT
+    /// in C0.1 until a store touches the cache line or TSC reaches `deadline`.
+    ///
+    /// # Safety
+    /// `word` must point to a live, 4-byte aligned u32 and WAITPKG must be available.
+    unsafe fn umwait_u32(word: *const u32, old: u32, deadline: u64) {
+        let lo = deadline as u32;
+        let hi = (deadline >> 32) as u32;
+        unsafe {
+            std::arch::asm!(
+                ".byte 0xf3, 0x0f, 0xae, 0xf0", // umonitor rax
+                "mov {tmp:e}, dword ptr [rax]",
+                "cmp {tmp:e}, {old:e}",
+                "jne 2f",
+                "mov eax, {lo:e}",
+                ".byte 0xf2, 0x0f, 0xae, 0xf1", // umwait ecx
+                "2:",
+                inout("rax") word => _,
+                in("ecx") UMWAIT_C01,
+                in("edx") hi,
+                lo = in(reg) lo,
+                old = in(reg) old,
+                tmp = out(reg) _,
+                options(nostack),
+            );
+        }
+    }
+
+    /// Arm UMONITOR on `word`, re-check its 64-bit value against `old`, and execute UMWAIT
+    /// in C0.1 until a store touches the cache line or TSC reaches `deadline`.
+    ///
+    /// # Safety
+    /// `word` must point to a live, 8-byte aligned u64 and WAITPKG must be available.
+    unsafe fn umwait_u64(word: *const u64, old: u64, deadline: u64) {
+        let lo = deadline as u32;
+        let hi = (deadline >> 32) as u32;
+        unsafe {
+            std::arch::asm!(
+                ".byte 0xf3, 0x0f, 0xae, 0xf0", // umonitor rax
+                "mov {tmp}, qword ptr [rax]",
+                "cmp {tmp}, {old}",
+                "jne 2f",
+                "mov eax, {lo:e}",
+                ".byte 0xf2, 0x0f, 0xae, 0xf1", // umwait ecx
+                "2:",
+                inout("rax") word => _,
+                in("ecx") UMWAIT_C01,
+                in("edx") hi,
+                lo = in(reg) lo,
+                old = in(reg) old,
+                tmp = out(reg) _,
+                options(nostack),
+            );
+        }
+    }
+
+    /// Wait up to `limit_us` microseconds (capped to `PAUSE_SPIN_US` without WAITPKG) for
+    /// `word` to differ from `old`. Returns `true` if `word` changed, `false` on timeout.
+    ///
+    /// # Safety
+    /// `word` must point to a live, 4-byte aligned u32 in coherent memory.
+    pub(super) unsafe fn wait_u32_change(word: *const u32, old: u32, limit_us: u64) -> bool {
+        // SAFETY: Caller guarantees `word` is live, 4-byte aligned, and valid for atomic reads.
+        let atomic = unsafe { AtomicU32::from_ptr(word as *mut u32) };
+        if atomic.load(Ordering::Acquire) != old {
+            return true;
+        }
+        if waitpkg_available() {
+            // SAFETY: RDTSC is always available on x86_64; WAITPKG checked above.
+            let deadline = unsafe { core::arch::x86_64::_rdtsc() }
+                .wrapping_add(tsc_ticks_per_us().saturating_mul(limit_us));
+            unsafe { umwait_u32(word, old, deadline) };
+            return atomic.load(Ordering::Acquire) != old;
+        }
+        let budget = Duration::from_micros(limit_us.min(PAUSE_SPIN_US));
+        let started = Instant::now();
+        let mut iter = 0u32;
+        loop {
+            if atomic.load(Ordering::Acquire) != old {
+                return true;
+            }
+            core::hint::spin_loop();
+            iter = iter.wrapping_add(1);
+            if iter % CLOCK_CHECK_STRIDE == 0 && started.elapsed() >= budget {
+                return atomic.load(Ordering::Acquire) != old;
+            }
+        }
+    }
+
+    /// Wait up to `limit_us` microseconds (capped to `PAUSE_SPIN_US` without WAITPKG) for either
+    /// `*word != old` (GPU completion wake) or `epoch >= target_epoch` (next step published by
+    /// rank zero). Returns `true` if either condition triggered, `false` on timeout.
+    ///
+    /// # Safety
+    /// `word` must point to a live, 4-byte aligned u32 in coherent memory.
+    pub(super) unsafe fn wait_u32_or_epoch(
+        word: *const u32,
+        old: u32,
+        epoch: &AtomicU64,
+        target_epoch: u64,
+        limit_us: u64,
+    ) -> bool {
+        // SAFETY: Caller guarantees `word` is live, 4-byte aligned, and valid for atomic reads.
+        let atomic = unsafe { AtomicU32::from_ptr(word as *mut u32) };
+        if atomic.load(Ordering::Acquire) != old || epoch.load(Ordering::Acquire) >= target_epoch {
+            return true;
+        }
+        if waitpkg_available() {
+            // UMWAIT monitors one cache line; keep the slice bounded so newly published steps
+            // on `epoch` are observed within ~10 us while still entering C0.1.
+            let slice_us = limit_us.min(10);
+            // SAFETY: RDTSC is always available on x86_64; WAITPKG checked above.
+            let deadline = unsafe { core::arch::x86_64::_rdtsc() }
+                .wrapping_add(tsc_ticks_per_us().saturating_mul(slice_us));
+            unsafe { umwait_u32(word, old, deadline) };
+            return atomic.load(Ordering::Acquire) != old
+                || epoch.load(Ordering::Acquire) >= target_epoch;
+        }
+        let budget = Duration::from_micros(limit_us.min(PAUSE_SPIN_US));
+        let started = Instant::now();
+        let mut iter = 0u32;
+        loop {
+            if atomic.load(Ordering::Acquire) != old
+                || epoch.load(Ordering::Acquire) >= target_epoch
+            {
+                return true;
+            }
+            core::hint::spin_loop();
+            iter = iter.wrapping_add(1);
+            if iter % CLOCK_CHECK_STRIDE == 0 && started.elapsed() >= budget {
+                return atomic.load(Ordering::Acquire) != old
+                    || epoch.load(Ordering::Acquire) >= target_epoch;
+            }
+        }
+    }
+
+    /// Wait up to `limit_us` microseconds for `word` to differ from `old`.
+    /// Returns `true` if `word` changed, `false` on timeout.
+    pub(in crate::execution) fn wait_u64_change(word: &AtomicU64, old: u64, limit_us: u64) -> bool {
+        if word.load(Ordering::Acquire) != old {
+            return true;
+        }
+        if waitpkg_available() {
+            // SAFETY: RDTSC is always available on x86_64; `word` is live and 8-byte aligned.
+            let deadline = unsafe { core::arch::x86_64::_rdtsc() }
+                .wrapping_add(tsc_ticks_per_us().saturating_mul(limit_us));
+            unsafe { umwait_u64(word.as_ptr() as *const u64, old, deadline) };
+            return word.load(Ordering::Acquire) != old;
+        }
+        let budget = Duration::from_micros(limit_us.min(PAUSE_SPIN_US));
+        let started = Instant::now();
+        let mut iter = 0u32;
+        loop {
+            if word.load(Ordering::Acquire) != old {
+                return true;
+            }
+            core::hint::spin_loop();
+            iter = iter.wrapping_add(1);
+            if iter % CLOCK_CHECK_STRIDE == 0 && started.elapsed() >= budget {
+                return word.load(Ordering::Acquire) != old;
+            }
+        }
+    }
+}
+
+/// Wait up to `limit_us` microseconds for `word` to differ from `old`, using
+/// WFET on aarch64 Linux, UMWAIT / bounded PAUSE on x86_64, or a single spin
+/// hint on other targets.
+pub(crate) fn wait_u64_change(
+    word: &std::sync::atomic::AtomicU64,
+    old: u64,
+    limit_us: u64,
+) -> bool {
+    #[cfg(any(all(target_arch = "aarch64", target_os = "linux"), target_arch = "x86_64"))]
+    {
+        host_wait::wait_u64_change(word, old, limit_us)
+    }
+    #[cfg(not(any(all(target_arch = "aarch64", target_os = "linux"), target_arch = "x86_64")))]
+    {
+        let _ = limit_us;
+        std::hint::spin_loop();
+        word.load(std::sync::atomic::Ordering::Acquire) != old
+    }
+}
+
+/// Longest intentional wait per park on aarch64 WFET. The GPU's wake-word write may end it early;
+/// anything that cannot touch the word waits for the deadline, the WFE event stream, or a spurious
+/// wake, whichever comes first.
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 const PARK_LIMIT_US: u64 = 100;
+
+/// Longest intentional wait per park on x86_64 (`UMWAIT` C0.1 uses this cap; the `PAUSE` fallback
+/// caps itself to `PAUSE_SPIN_US`).
+#[cfg(target_arch = "x86_64")]
+const PARK_LIMIT_US: u64 = 50;
 
 pub struct Upload<'a> {
     pub buffer: &'a str,
@@ -386,21 +712,54 @@ impl Readback {
     }
 }
 
+fn parse_direct_input_htod_flag(value: Option<&str>) -> Option<bool> {
+    match value?.trim() {
+        "0" | "false" | "FALSE" | "off" | "OFF" | "no" | "NO" => Some(false),
+        "1" | "true" | "TRUE" | "on" | "ON" | "yes" | "YES" => Some(true),
+        _ => None,
+    }
+}
+
+fn resolve_direct_input_htod(primary: Option<&str>, alias: Option<&str>) -> bool {
+    parse_direct_input_htod_flag(primary)
+        .or_else(|| parse_direct_input_htod_flag(alias))
+        .unwrap_or(true)
+}
+
+/// Prefer coalesced direct `cuMemcpyHtoDAsync_v2` calls from each rank's double-buffered
+/// pinned input frame instead of `cuMemcpyBatchAsync_v2`. On multi-GPU single-process
+/// CUDA 13 deployments, concurrent `cuMemcpyBatchAsync_v2` calls across 8 contexts hit a
+/// driver-global serialization lock (up to 67 ms staircase on 8k prefill and 56 us/call on
+/// decode), whereas direct `cuMemcpyHtoDAsync_v2` enqueues lock-free in parallel per rank.
+///
+/// Toggleable via `FLARE_INPUT_HTOD_ASYNC` (or alias `FLARE_ENGRAM_STAGED_HTOD`): default
+/// ON (`1`); set `=0` to revert to `cuMemcpyBatchAsync_v2` for clean A/B comparisons.
+fn use_direct_input_htod() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let primary = std::env::var("FLARE_INPUT_HTOD_ASYNC").ok();
+        let alias = std::env::var("FLARE_ENGRAM_STAGED_HTOD").ok();
+        resolve_direct_input_htod(primary.as_deref(), alias.as_deref())
+    })
+}
+
 struct InputCopyBatches {
     destinations: Vec<u64>,
     sources: Vec<u64>,
     sizes: Vec<usize>,
     bytes: usize,
+    coalesced: Vec<ResolvedUpload>,
 }
 
 impl InputCopyBatches {
     fn new(capacity: usize) -> Self {
-        let capacity = capacity.min(BATCH_ENTRIES);
+        let batch_capacity = capacity.min(BATCH_ENTRIES);
         Self {
-            destinations: Vec::with_capacity(capacity),
-            sources: Vec::with_capacity(capacity),
-            sizes: Vec::with_capacity(capacity),
+            destinations: Vec::with_capacity(batch_capacity),
+            sources: Vec::with_capacity(batch_capacity),
+            sizes: Vec::with_capacity(batch_capacity),
             bytes: 0,
+            coalesced: Vec::with_capacity(capacity),
         }
     }
 
@@ -439,6 +798,120 @@ impl InputCopyBatches {
         self.clear();
         Ok(())
     }
+
+    /// Coalesce copies that are exactly contiguous on both device and host (never bridging
+    /// omitted gaps) and emit each span for direct `cuMemcpyHtoDAsync_v2` submission.
+    fn submit_direct(
+        &mut self,
+        copies: impl Iterator<Item = ResolvedUpload>,
+        mut emit: impl FnMut(ResolvedUpload) -> Result<()>,
+    ) -> Result<()> {
+        self.coalesced.clear();
+        self.coalesced.extend(copies.filter(|copy| copy.nbytes > 0));
+        if self.coalesced.is_empty() {
+            return Ok(());
+        }
+        self.coalesced.sort_unstable_by_key(|copy| copy.device_address);
+        let mut write = 0usize;
+        for read in 1..self.coalesced.len() {
+            let next = self.coalesced[read];
+            let prev = &mut self.coalesced[write];
+            if prev.device_address.checked_add(prev.nbytes) == Some(next.device_address)
+                && prev.host_offset.checked_add(prev.nbytes) == Some(next.host_offset)
+            {
+                prev.nbytes += next.nbytes;
+            } else {
+                write += 1;
+                self.coalesced[write] = next;
+            }
+        }
+        let count = write + 1;
+        let result = (|| -> Result<()> {
+            for index in 0..count {
+                emit(self.coalesced[index])?;
+            }
+            Ok(())
+        })();
+        self.coalesced.clear();
+        result
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BoundUploadSpec {
+    host_offset: usize,
+    device_address: usize,
+    binding_nbytes: usize,
+    dtype_size: usize,
+}
+
+struct GraphUploadIndex {
+    frame_index: ResolvedUpload,
+    submission_sequence: ResolvedUpload,
+    bindings: HashMap<String, BoundUploadSpec>,
+}
+
+impl GraphUploadIndex {
+    fn build(manifest: &ExecutionManifest) -> Result<Vec<Self>> {
+        let buffers: HashMap<&str, &super::BufferDescriptor> = manifest
+            .buffers
+            .iter()
+            .map(|buffer| (buffer.name.as_str(), buffer))
+            .collect();
+        let mut graphs = Vec::with_capacity(manifest.graphs.len());
+        for graph in &manifest.graphs {
+            let mut bindings = HashMap::with_capacity(graph.input_bindings.len());
+            let mut frame_index = None;
+            let mut submission_sequence = None;
+            for binding in &graph.input_bindings {
+                let buffer = *buffers.get(binding.buffer_name.as_str()).ok_or_else(|| {
+                    Error::execution(
+                        ExecutionError::Manifest,
+                        format!("unknown buffer {:?}", binding.buffer_name),
+                    )
+                })?;
+                if binding.buffer_name == "frame_index" {
+                    frame_index = Some(ResolvedUpload {
+                        host_offset: binding.host_offset,
+                        device_address: buffer.address,
+                        nbytes: buffer.nbytes,
+                    });
+                } else if binding.buffer_name == "submission_sequence" {
+                    submission_sequence = Some(ResolvedUpload {
+                        host_offset: binding.host_offset,
+                        device_address: buffer.address,
+                        nbytes: buffer.nbytes,
+                    });
+                } else {
+                    bindings.insert(
+                        binding.buffer_name.clone(),
+                        BoundUploadSpec {
+                            host_offset: binding.host_offset,
+                            device_address: buffer.address,
+                            binding_nbytes: binding.nbytes,
+                            dtype_size: buffer.dtype.size(),
+                        },
+                    );
+                }
+            }
+            graphs.push(Self {
+                frame_index: frame_index.ok_or_else(|| {
+                    Error::execution(
+                        ExecutionError::Upload,
+                        "graph lacks a reserved input binding",
+                    )
+                })?,
+                submission_sequence: submission_sequence.ok_or_else(|| {
+                    Error::execution(
+                        ExecutionError::Upload,
+                        "graph lacks a reserved input binding",
+                    )
+                })?,
+                bindings,
+            });
+        }
+        Ok(graphs)
+    }
 }
 
 struct Resources {
@@ -453,6 +926,7 @@ struct Resources {
 /// Thread-bound executor over one borrowed prepared model and its CUDA context.
 pub struct GraphExecutor {
     manifest: ExecutionManifest,
+    upload_index: Vec<GraphUploadIndex>,
     pub(super) copy_logprobs: bool,
     resources: Option<Resources>,
     resolved_uploads: Vec<ResolvedUpload>,
@@ -483,6 +957,19 @@ impl GraphExecutor {
     /// Construct rank-local streams without launching any collective graphs.
     pub(super) unsafe fn new_unstarted(manifest: ExecutionManifest) -> Result<Self> {
         manifest.validate()?;
+        let upload_index = GraphUploadIndex::build(&manifest)?;
+        let direct_htod = use_direct_input_htod();
+        static INPUT_UPLOAD_ANNOUNCED: Once = Once::new();
+        INPUT_UPLOAD_ANNOUNCED.call_once(|| {
+            eprintln!(
+                "[flare] input upload path: {}",
+                if direct_htod {
+                    "direct coalesced cuMemcpyHtoDAsync_v2"
+                } else {
+                    "batched cuMemcpyBatchAsync_v2 (override)"
+                }
+            );
+        });
         let upload_capacity = manifest
             .graphs
             .iter()
@@ -537,17 +1024,17 @@ impl GraphExecutor {
             })
         };
         let frames = [frame()?, frame()?];
-        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+        #[cfg(any(all(target_arch = "aarch64", target_os = "linux"), target_arch = "x86_64"))]
         let wake = if host_wait::available() {
             let word = copy.mapped_host_buffer(64)?;
             let device = copy.mapped_address(&word)?;
             static ANNOUNCED: std::sync::Once = std::sync::Once::new();
-            ANNOUNCED.call_once(|| eprintln!("[flare] frame completion wait: WFET"));
+            ANNOUNCED.call_once(|| eprintln!("[flare] frame completion wait: {}", host_wait::mode_label()));
             Some(CompletionWake { word, device })
         } else {
             None
         };
-        #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
+        #[cfg(not(any(all(target_arch = "aarch64", target_os = "linux"), target_arch = "x86_64")))]
         let wake = None;
         let engram = manifest
             .engram
@@ -556,6 +1043,7 @@ impl GraphExecutor {
             .transpose()?;
         Ok(Self {
             manifest,
+            upload_index,
             copy_logprobs: true,
             resources: Some(Resources {
                 model,
@@ -699,11 +1187,13 @@ impl GraphExecutor {
             && (!grammar_constrained
                 || resources.frames.iter().all(|frame| frame.pending.is_none()))
     }
-    /// Wait briefly for the oldest pending frame instead of yielding the CPU. Returns false,
-    /// without waiting, when no frame is pending, the wake word already reached the frame, or
-    /// this CPU has no WFxT; the caller then keeps its own polling step.
+    /// Wait briefly for the oldest pending frame's mapped wake word instead of yielding the CPU.
+    /// Returns `true` when the wake word already reached the oldest pending fence or changed
+    /// during the bounded wait (the caller should re-poll immediately without `yield_now`), and
+    /// `false` when no frame is pending, the wake word is unsupported, or the bounded wait timed
+    /// out without observing a change.
     pub fn park(&self) -> bool {
-        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+        #[cfg(any(all(target_arch = "aarch64", target_os = "linux"), target_arch = "x86_64"))]
         {
             let Some(resources) = self.resources.as_ref() else { return false };
             let Some(wake) = resources.wake.as_ref() else { return false };
@@ -721,15 +1211,56 @@ impl GraphExecutor {
             let seen = unsafe { std::sync::atomic::AtomicU32::from_ptr(word as *mut u32) }
                 .load(std::sync::atomic::Ordering::Acquire);
             if (seen.wrapping_sub(target as u32) as i32) >= 0 {
-                return false;
+                return true;
             }
-            let deadline = host_wait::ticks() + host_wait::frequency() * PARK_LIMIT_US / 1_000_000;
             // SAFETY: As above; `available` gated the creation of `wake`.
-            unsafe { host_wait::wait_change(word, seen, deadline) };
-            true
+            unsafe { host_wait::wait_u32_change(word, seen, PARK_LIMIT_US) }
         }
-        #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
+        #[cfg(not(any(all(target_arch = "aarch64", target_os = "linux"), target_arch = "x86_64")))]
         false
+    }
+
+    /// Wait briefly for either the oldest pending frame's mapped wake word or a newly published
+    /// local rank dispatch epoch (`epoch >= target_epoch`). Prevents peer rank threads from
+    /// sitting in a blind completion-word spin + `sched_yield` when rank zero publishes the
+    /// next pipelined step while a prior frame is running on GPU.
+    pub(super) fn park_or_epoch(
+        &self,
+        epoch: &std::sync::atomic::AtomicU64,
+        target_epoch: u64,
+    ) -> bool {
+        if epoch.load(std::sync::atomic::Ordering::Acquire) >= target_epoch {
+            return true;
+        }
+        #[cfg(any(all(target_arch = "aarch64", target_os = "linux"), target_arch = "x86_64"))]
+        {
+            let Some(resources) = self.resources.as_ref() else { return false };
+            let Some(wake) = resources.wake.as_ref() else { return false };
+            let Some(target) = resources
+                .frames
+                .iter()
+                .filter_map(|frame| frame.pending.as_ref())
+                .map(|pending| pending.fence.0)
+                .min()
+            else {
+                return false;
+            };
+            let word = wake.word.address() as *const u32;
+            // SAFETY: The mapped word is live, aligned and written only by the copy stream.
+            let seen = unsafe { std::sync::atomic::AtomicU32::from_ptr(word as *mut u32) }
+                .load(std::sync::atomic::Ordering::Acquire);
+            if (seen.wrapping_sub(target as u32) as i32) >= 0 {
+                return true;
+            }
+            // SAFETY: As above; `available` gated the creation of `wake`.
+            unsafe {
+                host_wait::wait_u32_or_epoch(word, seen, epoch, target_epoch, PARK_LIMIT_US)
+            }
+        }
+        #[cfg(not(any(all(target_arch = "aarch64", target_os = "linux"), target_arch = "x86_64")))]
+        {
+            false
+        }
     }
 
     pub fn outstanding(&self) -> usize {
@@ -750,7 +1281,13 @@ impl GraphExecutor {
         grammar: bool,
     ) -> Result<Option<Fence>> {
         let fence = self.next_fence()?;
-        validate_uploads(&self.manifest, graph, uploads, &mut self.resolved_uploads)?;
+        validate_uploads_indexed(
+            &self.manifest,
+            self.upload_index.get(graph),
+            graph,
+            uploads,
+            &mut self.resolved_uploads,
+        )?;
         if !self.can_submit(grammar || !matches!(self.manifest.graphs[graph].kind,
             GraphKind::Decode | GraphKind::Speculative)) {
             return Ok(None);
@@ -806,8 +1343,9 @@ impl GraphExecutor {
             })?;
         let grammar_constrained = grammar_constrained
             || !matches!(graph.kind, GraphKind::Decode | GraphKind::Speculative);
-        let mut resolved = validate_uploads(
+        let mut resolved = validate_uploads_indexed(
             &self.manifest,
+            self.upload_index.get(graph_index),
             graph_index,
             uploads,
             &mut self.resolved_uploads,
@@ -868,20 +1406,43 @@ impl GraphExecutor {
             queued,
         });
         self.next_sequence += 1;
+        let frame: &Frame = &*frame;
+        let direct_htod = use_direct_input_htod();
         let mut operation = || -> Result<()> {
-            // Validated destinations are disjoint, so copies within a batch do
+            // Validated destinations are disjoint, so copies within a step do
             // not depend on each other. Omitted input ranges remain untouched.
-            resources.input_copies.submit(frame.input.address(), resolved.copies(), |dst, src, sizes| {
-                // SAFETY: The manifest and pinned frame retain every validated
-                // range. Pending frames remain immutable until completion, and
-                // enqueue failures retain their owners until both streams drain.
-                // Descriptor slices are consumed synchronously by the driver.
-                unsafe { resources.model.copy_batch(dst, src, sizes) }
-            })?;
+            if direct_htod {
+                resources.input_copies.submit_direct(resolved.copies(), |copy| {
+                    // SAFETY: The manifest and pinned frame retain every validated
+                    // range. Pending frames remain immutable until completion, and
+                    // enqueue failures retain their owners until both streams drain.
+                    unsafe {
+                        resources.model.upload(
+                            copy.device_address,
+                            &frame.input,
+                            copy.host_offset,
+                            copy.nbytes,
+                        )
+                    }
+                })?;
+            } else {
+                resources.input_copies.submit(frame.input.address(), resolved.copies(), |dst, src, sizes| {
+                    // SAFETY: The manifest and pinned frame retain every validated
+                    // range. Pending frames remain immutable until completion, and
+                    // enqueue failures retain their owners until both streams drain.
+                    // Descriptor slices are consumed synchronously by the driver.
+                    unsafe { resources.model.copy_batch(dst, src, sizes) }
+                })?;
+            }
             resources.model.record(&frame.started)?;
             if crate::engram::consumes(graph.kind) {
                 if let Some(engram) = &resources.engram {
-                    engram.enqueue(fence.0, graph.packed_tokens(), uploads, &frame.started)?;
+                    engram.enqueue_validated(
+                        fence.0,
+                        graph.packed_tokens(),
+                        uploads,
+                        &frame.started,
+                    )?;
                 }
             }
             resources.model.launch(graph.handle)?;
@@ -1232,6 +1793,16 @@ pub(super) fn validate_uploads<'uploads, 'bytes, 'storage>(
     uploads: &'uploads [Upload<'bytes>],
     storage: &'storage mut Vec<ResolvedUpload>,
 ) -> Result<ResolvedUploads<'uploads, 'bytes, 'storage>> {
+    validate_uploads_indexed(manifest, None, graph_index, uploads, storage)
+}
+
+fn validate_uploads_indexed<'uploads, 'bytes, 'storage>(
+    manifest: &ExecutionManifest,
+    index: Option<&GraphUploadIndex>,
+    graph_index: usize,
+    uploads: &'uploads [Upload<'bytes>],
+    storage: &'storage mut Vec<ResolvedUpload>,
+) -> Result<ResolvedUploads<'uploads, 'bytes, 'storage>> {
     storage.clear();
     let graph = manifest
         .graphs
@@ -1250,26 +1821,29 @@ pub(super) fn validate_uploads<'uploads, 'bytes, 'storage>(
             "upload count exceeds the nonempty input-fragment bound",
         ));
     }
-    let reserved = |name: &str| -> Result<ResolvedUpload> {
-        let binding = graph
-            .input_bindings
-            .iter()
-            .find(|binding| binding.buffer_name == name)
-            .ok_or_else(|| {
-                Error::execution(
-                    ExecutionError::Upload,
-                    "graph lacks a reserved input binding",
-                )
-            })?;
-        let buffer = manifest.buffer(name)?;
-        Ok(ResolvedUpload {
-            host_offset: binding.host_offset,
-            device_address: buffer.address,
-            nbytes: buffer.nbytes,
-        })
+    let (frame_index, submission_sequence) = if let Some(index) = index {
+        (index.frame_index, index.submission_sequence)
+    } else {
+        let reserved = |name: &str| -> Result<ResolvedUpload> {
+            let binding = graph
+                .input_bindings
+                .iter()
+                .find(|binding| binding.buffer_name == name)
+                .ok_or_else(|| {
+                    Error::execution(
+                        ExecutionError::Upload,
+                        "graph lacks a reserved input binding",
+                    )
+                })?;
+            let buffer = manifest.buffer(name)?;
+            Ok(ResolvedUpload {
+                host_offset: binding.host_offset,
+                device_address: buffer.address,
+                nbytes: buffer.nbytes,
+            })
+        };
+        (reserved("frame_index")?, reserved("submission_sequence")?)
     };
-    let frame_index = reserved("frame_index")?;
-    let submission_sequence = reserved("submission_sequence")?;
     for upload in uploads {
         if ["frame_index", "submission_sequence"].contains(&upload.buffer) {
             return Err(Error::execution(
@@ -1277,21 +1851,33 @@ pub(super) fn validate_uploads<'uploads, 'bytes, 'storage>(
                 "reserved executor inputs cannot be overridden",
             ));
         }
-        let binding = graph
-            .input_bindings
-            .iter()
-            .find(|binding| binding.buffer_name == upload.buffer)
-            .ok_or_else(|| {
+        let spec = if let Some(index) = index {
+            *index.bindings.get(upload.buffer).ok_or_else(|| {
                 Error::execution(ExecutionError::Upload, "upload is not bound by this graph")
-            })?;
-        let buffer = manifest.buffer(upload.buffer)?;
+            })?
+        } else {
+            let binding = graph
+                .input_bindings
+                .iter()
+                .find(|binding| binding.buffer_name == upload.buffer)
+                .ok_or_else(|| {
+                    Error::execution(ExecutionError::Upload, "upload is not bound by this graph")
+                })?;
+            let buffer = manifest.buffer(upload.buffer)?;
+            BoundUploadSpec {
+                host_offset: binding.host_offset,
+                device_address: buffer.address,
+                binding_nbytes: binding.nbytes,
+                dtype_size: buffer.dtype.size(),
+            }
+        };
         if upload.bytes.is_empty()
-            || upload.offset % buffer.dtype.size() != 0
-            || upload.bytes.len() % buffer.dtype.size() != 0
+            || upload.offset % spec.dtype_size != 0
+            || upload.bytes.len() % spec.dtype_size != 0
             || upload
                 .offset
                 .checked_add(upload.bytes.len())
-                .is_none_or(|end| end > binding.nbytes)
+                .is_none_or(|end| end > spec.binding_nbytes)
         {
             return Err(Error::execution(
                 ExecutionError::Upload,
@@ -1299,8 +1885,8 @@ pub(super) fn validate_uploads<'uploads, 'bytes, 'storage>(
             ));
         }
         let resolved = ResolvedUpload {
-            host_offset: binding.host_offset + upload.offset,
-            device_address: buffer.address + upload.offset,
+            host_offset: spec.host_offset + upload.offset,
+            device_address: spec.device_address + upload.offset,
             nbytes: upload.bytes.len(),
         };
         // Manifest validation makes different buffers' host spans disjoint.
@@ -1406,34 +1992,39 @@ pub(super) fn decode_records(
         ));
     }
     let mut records = CompletionRecords {
-        records: vec![CompletionRecord::default(); capacity],
+        records: Vec::with_capacity(capacity),
     };
-    for (record, bytes) in records.iter_mut().zip(bytes.chunks_exact(fields * 8)) {
-        let mut fields = vec![0i64; fields];
-        for (field, bytes) in fields.iter_mut().zip(bytes.chunks_exact(8)) {
-            *field = i64::from_le_bytes(bytes.try_into().unwrap());
+    let token_count = fields - COMPLETION_METADATA_FIELDS;
+    for row_bytes in bytes.chunks_exact(fields * 8) {
+        let field = |index: usize| -> i64 {
+            let start = index * 8;
+            i64::from_le_bytes(row_bytes[start..start + 8].try_into().unwrap())
+        };
+        let mut tokens = Vec::with_capacity(token_count);
+        for chunk in row_bytes[COMPLETION_METADATA_FIELDS * 8..].chunks_exact(8) {
+            tokens.push(i64::from_le_bytes(chunk.try_into().unwrap()));
         }
-        *record = CompletionRecord {
-            generation: fields[0],
-            submission_sequence: fields[1],
-            consumed_tokens: fields[2],
-            generated_tokens: fields[3],
-            token_id: fields[4],
-            status: fields[5],
-            error_code: fields[6],
-            reserved: fields[7],
+        let record = CompletionRecord {
+            generation: field(0),
+            submission_sequence: field(1),
+            consumed_tokens: field(2),
+            generated_tokens: field(3),
+            token_id: field(4),
+            status: field(5),
+            error_code: field(6),
+            reserved: field(7),
             vector: Some(TokenVector {
-                emitted_count: fields[8],
-                offered_drafts: fields[9],
-                accepted_drafts: fields[10],
-                copy_offered_mask: fields[11],
-                model_reserved: fields[12],
-                draft_cache_consumed: fields[13],
-                verification_width: fields[15],
-                tokens: fields[COMPLETION_METADATA_FIELDS..].to_vec(),
+                emitted_count: field(8),
+                offered_drafts: field(9),
+                accepted_drafts: field(10),
+                copy_offered_mask: field(11),
+                model_reserved: field(12),
+                draft_cache_consumed: field(13),
+                verification_width: field(15),
+                tokens,
             }),
         };
-        if record.status != 0 && fields[14] != 0 {
+        if record.status != 0 && field(14) != 0 {
             return Err(Error::execution(
                 ExecutionError::Completion,
                 "reserved vector completion field must be zero",
@@ -1455,6 +2046,7 @@ pub(super) fn decode_records(
                 "invalid or stale device completion record",
             ));
         }
+        records.records.push(record);
     }
     Ok(records)
 }
@@ -1653,6 +2245,177 @@ mod input_copy_tests {
             Ok(())
         }).unwrap();
         batches.submit(8192, std::iter::empty(), |_, _, _| panic!("empty input must not enqueue")).unwrap();
+    }
+
+    #[test]
+    fn direct_input_htod_coalesces_only_adjacent_host_and_device_spans() {
+        let mut batches = InputCopyBatches::new(4);
+        let copies = [
+            // Contiguous with the 3rd item on both host and device (arriving out of order).
+            ResolvedUpload { host_offset: 32, device_address: 0x2010, nbytes: 16 },
+            // Separate buffer with a device gap (omitted range must stay untouched).
+            ResolvedUpload { host_offset: 64, device_address: 0x3000, nbytes: 8 },
+            // Immediately precedes item 0 on both host (16..32) and device (0x2000..0x2010).
+            ResolvedUpload { host_offset: 16, device_address: 0x2000, nbytes: 16 },
+            // Adjacent on device (0x3008) to item 1, but has a host gap (80 != 72): must NOT merge.
+            ResolvedUpload { host_offset: 80, device_address: 0x3008, nbytes: 8 },
+            // Adjacent on host (48) to merged item 0+2, but has a device gap (0x2040 != 0x2020): must NOT merge.
+            ResolvedUpload { host_offset: 48, device_address: 0x2040, nbytes: 12 },
+        ];
+        let mut emitted = Vec::new();
+        batches
+            .submit_direct(copies.iter().copied(), |copy| {
+                emitted.push(copy);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            emitted,
+            vec![
+                ResolvedUpload { host_offset: 16, device_address: 0x2000, nbytes: 32 },
+                ResolvedUpload { host_offset: 48, device_address: 0x2040, nbytes: 12 },
+                ResolvedUpload { host_offset: 64, device_address: 0x3000, nbytes: 8 },
+                ResolvedUpload { host_offset: 80, device_address: 0x3008, nbytes: 8 },
+            ]
+        );
+        assert!(batches.coalesced.is_empty());
+
+        // Empty copies emit nothing.
+        batches
+            .submit_direct(std::iter::empty(), |_| panic!("empty input must not enqueue"))
+            .unwrap();
+
+        // Failure clears coalesced scratch so subsequent calls see no stale entries.
+        let mut calls = 0;
+        assert!(
+            batches
+                .submit_direct(copies.iter().copied(), |_| {
+                    calls += 1;
+                    Err("upload failed".into())
+                })
+                .is_err()
+        );
+        assert_eq!(calls, 1);
+        assert!(batches.coalesced.is_empty());
+    }
+
+    #[test]
+    fn direct_input_htod_toggle_defaults_on_and_honors_primary_and_alias() {
+        assert!(resolve_direct_input_htod(None, None));
+        assert!(!resolve_direct_input_htod(Some("0"), None));
+        assert!(!resolve_direct_input_htod(Some("false"), None));
+        assert!(!resolve_direct_input_htod(Some("OFF"), None));
+        assert!(resolve_direct_input_htod(Some("1"), Some("0")));
+        assert!(!resolve_direct_input_htod(Some("0"), Some("1")));
+        assert!(!resolve_direct_input_htod(None, Some("0")));
+        assert!(resolve_direct_input_htod(None, Some("1")));
+        assert!(!resolve_direct_input_htod(Some("invalid"), Some("0")));
+        assert!(resolve_direct_input_htod(Some("invalid"), None));
+    }
+
+    #[test]
+    fn graph_upload_index_matches_unindexed_validation() {
+        let manifest = super::super::tests::manifest();
+        let index = GraphUploadIndex::build(&manifest).unwrap();
+        let data = 42i64.to_le_bytes();
+        let uploads = [Upload {
+            buffer: "tokens",
+            offset: 8,
+            bytes: &data,
+        }];
+        let mut unindexed_storage = Vec::new();
+        let mut indexed_storage = Vec::new();
+        let unindexed =
+            validate_uploads(&manifest, 0, &uploads, &mut unindexed_storage).unwrap();
+        let indexed = validate_uploads_indexed(
+            &manifest,
+            index.get(0),
+            0,
+            &uploads,
+            &mut indexed_storage,
+        )
+        .unwrap();
+        assert_eq!(
+            unindexed.copies().collect::<Vec<_>>(),
+            indexed.copies().collect::<Vec<_>>()
+        );
+
+        // Reserved and unbound errors must match identically.
+        for bad in [
+            Upload { buffer: "frame_index", offset: 0, bytes: &[0; 4] },
+            Upload { buffer: "unknown", offset: 0, bytes: &[0; 8] },
+            Upload { buffer: "tokens", offset: 4, bytes: &data },
+        ] {
+            let slice = [bad];
+            let err_plain =
+                validate_uploads(&manifest, 0, &slice, &mut unindexed_storage).err().unwrap();
+            let err_idx = validate_uploads_indexed(
+                &manifest,
+                index.get(0),
+                0,
+                &slice,
+                &mut indexed_storage,
+            )
+            .err()
+            .unwrap();
+            assert_eq!(err_plain.to_string(), err_idx.to_string());
+        }
+    }
+
+    #[cfg(any(all(target_arch = "aarch64", target_os = "linux"), target_arch = "x86_64"))]
+    #[test]
+    fn host_wait_observes_immediate_cross_thread_and_bounded_timeout_transitions() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU32, AtomicU64, Ordering},
+        };
+        use std::time::Duration;
+
+        let word32 = Arc::new(AtomicU32::new(7));
+        // Already changed: returns immediately.
+        assert!(unsafe { host_wait::wait_u32_change(word32.as_ptr() as *const u32, 6, 50) });
+        // Unchanged: times out cleanly within a bounded window.
+        let started = Instant::now();
+        assert!(!unsafe { host_wait::wait_u32_change(word32.as_ptr() as *const u32, 7, 25) });
+        assert!(started.elapsed() < Duration::from_millis(50));
+
+        // Dual wait wakes immediately when either the u32 wake word or the u64 epoch advances.
+        let epoch = Arc::new(AtomicU64::new(3));
+        assert!(unsafe {
+            host_wait::wait_u32_or_epoch(word32.as_ptr() as *const u32, 7, &epoch, 3, 50)
+        });
+        assert!(!unsafe {
+            host_wait::wait_u32_or_epoch(word32.as_ptr() as *const u32, 7, &epoch, 4, 10)
+        });
+        let epoch_producer = epoch.clone();
+        let epoch_writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_micros(200));
+            epoch_producer.store(4, Ordering::Release);
+        });
+        let dual_start = Instant::now();
+        while !unsafe {
+            host_wait::wait_u32_or_epoch(word32.as_ptr() as *const u32, 7, &epoch, 4, 50)
+        } {
+            assert!(dual_start.elapsed() < Duration::from_secs(1), "dual wait timed out");
+        }
+        assert_eq!(epoch.load(Ordering::Acquire), 4);
+        epoch_writer.join().unwrap();
+
+        // Cross-thread wake on u64 epoch word.
+        let word64 = Arc::new(AtomicU64::new(1));
+        assert!(host_wait::wait_u64_change(&word64, 0, 50));
+        assert!(!host_wait::wait_u64_change(&word64, 1, 10));
+        let producer = word64.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_micros(200));
+            producer.store(2, Ordering::Release);
+        });
+        let wait_start = Instant::now();
+        while !host_wait::wait_u64_change(&word64, 1, 50) {
+            assert!(wait_start.elapsed() < Duration::from_secs(1), "u64 wake timed out");
+        }
+        assert_eq!(word64.load(Ordering::Acquire), 2);
+        writer.join().unwrap();
     }
 }
 

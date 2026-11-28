@@ -35,8 +35,8 @@ pub struct Gpu {
     pub uuid: String,
     /// Product name, such as `NVIDIA GB300`.
     pub name: String,
-    /// Flare hardware revision: `gb10`, `gb202`, `gb300`, or `sm{major}{minor}` for any other
-    /// compute capability.
+    /// Flare hardware revision: `ad102`, `ga102`, `gb10`, `gb202`, `gb300`, or `sm{major}{minor}`
+    /// for any other compute capability.
     pub revision: String,
     /// Device memory in bytes. NVML reports no device memory for an integrated GPU that shares
     /// host memory (GB10); this field then holds the host's `MemTotal`.
@@ -219,13 +219,15 @@ pub fn enumerate() -> Result<Vec<Gpu>, Failure> {
     }
 }
 
-/// The Flare hardware revision of a compute capability: `gb10`, `gb202`, `gb300`, or
-/// `sm{major}{minor}`.
+/// The Flare hardware revision of a compute capability: `ad102`, `ga102`, `gb10`, `gb202`,
+/// `gb300`, or `sm{major}{minor}`.
 pub fn capability_revision(major: i32, minor: i32) -> String {
     match (major, minor) {
         (12, 1) => "gb10".into(),
         (12, 0) => "gb202".into(),
         (10, 3) => "gb300".into(),
+        (8, 9) => "ad102".into(),
+        (8, 6) => "ga102".into(),
         _ => format!("sm{major}{minor}"),
     }
 }
@@ -298,27 +300,13 @@ fn revision(pci_device_id: u32, major: c_int, minor: c_int) -> String {
     if let Some(revision) = platform(pci_device_id) {
         return revision.into();
     }
-    match (major, minor) {
-        (12, 1) => "gb10".into(),
-        (12, 0) => "gb202".into(),
-        (10, 3) => "gb300".into(),
-        _ => format!("sm{major}{minor}"),
-    }
+    capability_revision(major, minor)
 }
 
-/// The PCI ID table of `crate::hardware`, which selects a revision before compute capability.
+/// The PCI ID table of `flare_helios::core::naming`, which selects a revision before compute
+/// capability.
 fn platform(pci_id: u32) -> Option<&'static str> {
-    if pci_id & 0xffff != 0x10de {
-        return None;
-    }
-    match pci_id >> 16 {
-        device if flare_helios::core::naming::GB300_DEVICES.contains(&device) => Some("gb300"),
-        0x2e12 => Some("gb10"),
-        0x2b85 | 0x2b87 | 0x2b8c | 0x2bb1 | 0x2bb2 | 0x2bb3 | 0x2bb4 | 0x2bb5 | 0x2bb9 | 0x2bbc => {
-            Some("gb202")
-        }
-        _ => None,
-    }
+    flare_helios::core::naming::platform_from_pci(pci_id)
 }
 
 /// Total and available host memory in bytes, which an integrated GPU allocates from.
@@ -354,6 +342,9 @@ mod tests {
         assert_eq!(revision(0x2e1210de, 12, 1), "gb10");
         assert_eq!(revision(0x2bb410de, 12, 0), "gb202");
         assert_eq!(revision(0x2b8510de, 9, 9), "gb202");
+        assert_eq!(revision(0x268410de, 9, 9), "ad102");
+        assert_eq!(revision(0x268510de, 9, 9), "ad102");
+        assert_eq!(revision(0x220410de, 9, 9), "ga102");
     }
 
     #[test]
@@ -362,6 +353,8 @@ mod tests {
         assert_eq!(revision(0x31c21234, 9, 0), "sm90");
         assert_eq!(revision(0x2e1310de, 12, 1), "gb10");
         assert_eq!(revision(0x2c0010de, 12, 0), "gb202");
+        assert_eq!(revision(0x26ff10de, 8, 9), "ad102");
+        assert_eq!(revision(0x22ff10de, 8, 6), "ga102");
         assert_eq!(revision(0x2bb41234, 9, 0), "sm90");
         assert_eq!(revision(0x233010de, 9, 0), "sm90");
         assert_eq!(revision(0x290110de, 10, 0), "sm100");

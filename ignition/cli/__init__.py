@@ -20,7 +20,7 @@ def _parser(*, recipes=(), prog="ignition") -> argparse.ArgumentParser:
     recipes = tuple(recipes)
     parser = argparse.ArgumentParser(
         prog=prog, allow_abbrev=False,
-        description="Prepare native runtime cores for NVIDIA SM103, SM120, and SM121 GPUs.",
+        description="Prepare native runtime cores for NVIDIA SM89, SM103, SM120, and SM121 GPUs.",
         formatter_class=argparse.RawDescriptionHelpFormatter, epilog=recipe_help(recipes=recipes, prog=prog))
     subparsers = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
@@ -194,6 +194,9 @@ def _preparation_arguments(running, *, model_default="defaults.model", recipes=(
                           help="maximum captured packed round graphs, independently of target-token rows;"
                                " excludes mandatory width-one and ordinary graphs. Requires packed adaptive"
                                " learned speculation (default: see MODEL --help)")
+    speculative.add_argument("--copy-verify-shapes", metavar="SHAPES",
+                          help="comma-separated wide copy-only verification shapes such as 1x16,1x24,2x16,4x16"
+                               " (DeepSeek V4.1; default: off)")
     advanced = running.add_argument_group("advanced options")
     advanced.add_argument("--force-moe-decode-a16", action=argparse.BooleanOptionalAction, default=None,
                           help="use W4A16 target routed experts for decode and verification, with calibrated A4 prefill;"
@@ -215,7 +218,7 @@ def _preparation_arguments(running, *, model_default="defaults.model", recipes=(
     advanced.add_argument("--vocabulary-parallel-sampling", action="store_true",
                           help="prepare vocabulary-sharded DSpark proposals and block rejection sampling"
                                " (DeepSeek V4.1; default: full-vocabulary sampling)")
-    advanced.add_argument("--mla-compute-mode", choices=("auto", "bf16"),
+    advanced.add_argument("--mla-compute-mode", choices=("auto", "bf16", "fp8"),
                           help="constrain MLA arithmetic while retaining packed KV storage and compatible"
                                " kernel tuning (default: see MODEL --help)")
     from .config import AUTOTUNE_EFFORTS
@@ -235,6 +238,10 @@ def _preparation_arguments(running, *, model_default="defaults.model", recipes=(
                                " rank, run row-local residual mixing on that shard, and gather normalized"
                                " branch inputs back to full rows (supported TP recipes; default: full-row"
                                " all-reduce)")
+    advanced.add_argument("--row-shard-attention", action="store_true",
+                          help="also run eligible prefill attention layers on each rank's row shard using"
+                               " replicated attention projections and KV gathers; requires"
+                               " --row-shard-prefill (supported TP recipes; default: off)")
     advanced.add_argument("--lock-gpu-clocks", action="store_true",
                           help="lock each tuning GPU to its maximum supported graphics clock during"
                                " autotuning; requires root or noninteractive sudo for nvidia-smi")

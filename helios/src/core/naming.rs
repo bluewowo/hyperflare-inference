@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Platforms a core may be named for. These are the NVIDIA device
 /// identifiers Flare already uses for revisions, not SM architecture names.
-pub const PLATFORMS: [&str; 4] = ["ga102", "gb10", "gb202", "gb300"];
+pub const PLATFORMS: [&str; 5] = ["ad102", "ga102", "gb10", "gb202", "gb300"];
 
 /// Platform for one NVIDIA PCI id in NVML's `device<<16 | vendor` layout.
 ///
@@ -24,6 +24,12 @@ pub const GB202_DEVICES: [u32; 9] = [
 
 /// GB10 and RTX Spark N1X device identifiers for the SM121 platform.
 pub const GB10_DEVICES: [u32; 5] = [0x2e02, 0x2e03, 0x2e06, 0x2e12, 0x2e2a];
+
+/// AD102 device identifiers for the SM89 platform: GeForce RTX 4090, 4090 D,
+/// RTX 6000/5000/5880 Ada, L40, L40S, and L20.
+pub const AD102_DEVICES: [u32; 8] = [
+    0x2684, 0x2685, 0x26b1, 0x26b2, 0x26b3, 0x26b5, 0x26b9, 0x26ba,
+];
 
 /// GA102 device identifiers for the SM86 platform: GeForce RTX 3090 Ti, 3090,
 /// 3080, 3080 Ti, 3080 12 GB and 3080 LHR.
@@ -42,6 +48,9 @@ pub fn platform_from_pci(pci_id: u32) -> Option<&'static str> {
     }
     if GB300_DEVICES.contains(&device) {
         return Some("gb300");
+    }
+    if AD102_DEVICES.contains(&device) {
+        return Some("ad102");
     }
     if GA102_DEVICES.contains(&device) {
         return Some("ga102");
@@ -172,6 +181,10 @@ mod tests {
             candidate("gb10", 8, at(1_792_228_980)).as_deref(),
             Some("gb10-tp8-202610170923")
         );
+        assert_eq!(
+            candidate("ad102", 8, at(1_792_228_980)).as_deref(),
+            Some("ad102-tp8-202610170923")
+        );
         assert!(candidate("sm120", 1, at(0)).is_none());
         assert!(candidate("gb202", 0, at(0)).is_none());
     }
@@ -194,6 +207,13 @@ mod tests {
                 "{device:#06x}"
             );
         }
+        for device in AD102_DEVICES {
+            assert_eq!(
+                platform_from_pci(device << 16 | 0x10de),
+                Some("ad102"),
+                "{device:#06x}"
+            );
+        }
         for device in GA102_DEVICES {
             assert_eq!(
                 platform_from_pci(device << 16 | 0x10de),
@@ -201,6 +221,7 @@ mod tests {
                 "{device:#06x}"
             );
         }
+        assert_eq!(platform_from_pci(0x2685_1af4), None);
         assert_eq!(platform_from_pci(0x2204_1af4), None);
         assert_eq!(platform_from_pci(0x2484_10de), None);
         assert_eq!(platform_from_pci(0x2bbc_1af4), None);
