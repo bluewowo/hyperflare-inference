@@ -27,6 +27,7 @@ use std::{
         mpsc,
     },
     thread::{self, JoinHandle},
+    time::Duration,
 };
 
 #[derive(Default)]
@@ -306,11 +307,12 @@ impl Requests {
                 ..
             } => {
                 let ready = unsafe { &*(flag as *const AtomicU64) };
+                let mut wait = WaitBackoff::new();
                 while ready.load(Ordering::Acquire) != sequence {
                     if cancelled.load(Ordering::Acquire) {
                         return Err("n-gram request cancelled".into());
                     }
-                    std::hint::spin_loop();
+                    wait.step();
                 }
                 Ok(unsafe { std::slice::from_raw_parts(address as *const i64, rows) }.to_vec())
             }
@@ -320,6 +322,59 @@ impl Requests {
 const STAGING_FRAMES: usize = 2;
 /// Rows warmed per advisory disk micro-batch before re-checking for a ready real gather.
 const WARM_BATCH_ROWS: usize = 1024;
+/// Rounds a waiting gather spins before it starts napping, enough to catch IDs
+/// the graph published before the wait began.
+const SPIN_ROUNDS: u32 = 1 << 12;
+/// Nap growth per round after the spin; the tenth round reaches `NAP_MAX`.
+const NAP_GROWTH: Duration = Duration::from_micros(25);
+/// Longest nap between rounds, under one decode step so that a nap delays the
+/// published IDs by no more than its own length.
+const NAP_MAX: Duration = Duration::from_micros(250);
+
+/// Gives up the core for one round of a wait that has spent its spin, napping
+/// `NAP_GROWTH` longer each round up to `NAP_MAX`.
+///
+/// Windows keeps the spin: its timer granularity is longer than `NAP_MAX`, so a
+/// nap there could delay the IDs by more than the decode step this wait stays
+/// under.
+#[cfg(not(windows))]
+fn yield_core(rounds: u32) {
+    thread::sleep(
+        NAP_GROWTH
+            .saturating_mul(rounds.saturating_add(1))
+            .min(NAP_MAX),
+    );
+}
+
+#[cfg(windows)]
+fn yield_core(_: u32) {
+    std::hint::spin_loop();
+}
+
+/// Adaptive wait state shared by the reader loop (`WaitReady`) and direct device waits.
+#[derive(Default)]
+struct WaitBackoff {
+    spins: u32,
+}
+
+impl WaitBackoff {
+    const fn new() -> Self {
+        Self { spins: 0 }
+    }
+
+    fn reset(&mut self) {
+        self.spins = 0;
+    }
+
+    fn step(&mut self) {
+        if self.spins < SPIN_ROUNDS {
+            std::hint::spin_loop();
+        } else {
+            yield_core(self.spins - SPIN_ROUNDS);
+        }
+        self.spins = self.spins.saturating_add(1);
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum ReaderAction {
@@ -549,12 +604,18 @@ impl Shared {
             } else {
                 0
             };
+            let warm_batch = WARM_BATCH_ROWS
+                .min(max_tokens.saturating_mul(table.heads))
+                .max(1);
+            // One worker serves every rank whose rows this table holds; a rank-partitioned
+            // table becomes a separate `Shared` with its own workers.
             let worker = thread::Builder::new()
                 .name(format!("flare-{}", table.event))
                 .spawn(move || {
                     let mut held: Option<Job> = None;
                     let mut pending_warm: Vec<i64> = Vec::with_capacity(prefetch_cap);
                     let mut warm_cursor = 0usize;
+                    let mut wait = WaitBackoff::new();
                     loop {
                         match next_reader_action(
                             &mut held,
@@ -563,6 +624,7 @@ impl Shared {
                             &stop,
                         ) {
                             ReaderAction::Gather => {
+                                wait.reset();
                                 let job = held.take().unwrap();
                                 // Any unconsumed advisory tail from the previous step is superseded.
                                 pending_warm.clear();
@@ -608,7 +670,8 @@ impl Shared {
                                 buffers.signal(job.generation);
                             }
                             ReaderAction::Warm => {
-                                let end = (warm_cursor + WARM_BATCH_ROWS).min(pending_warm.len());
+                                wait.reset();
+                                let end = (warm_cursor + warm_batch).min(pending_warm.len());
                                 // Advisory warming is best-effort and never poisons a staging frame.
                                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                                     || reader.warm(&planes, &pending_warm[warm_cursor..end]),
@@ -620,12 +683,15 @@ impl Shared {
                                 }
                             }
                             ReaderAction::WaitReady => {
-                                std::hint::spin_loop();
+                                wait.step();
                             }
-                            ReaderAction::BlockRecv => match receiver.recv() {
-                                Ok(job) => held = Some(job),
-                                Err(_) => break,
-                            },
+                            ReaderAction::BlockRecv => {
+                                wait.reset();
+                                match receiver.recv() {
+                                    Ok(job) => held = Some(job),
+                                    Err(_) => break,
+                                }
+                            }
                             ReaderAction::Exit => break,
                         }
                     }
@@ -779,6 +845,16 @@ impl Transfers {
                 .as_deref()
                 .map(|name| {
                     let (address, nbytes) = resolve_mailbox(name)?;
+                    let required = binding
+                        .shared
+                        .max_tokens
+                        .checked_mul(table.heads)
+                        .and_then(|rows| rows.checked_add(1))
+                        .and_then(|slots| slots.checked_mul(std::mem::size_of::<i64>()))
+                        .ok_or("n-gram request mailbox exceeds host range")?;
+                    if nbytes < required {
+                        return Err("n-gram request mailbox is smaller than staged capacity".into());
+                    }
                     Ok::<_, Error>((address, address + nbytes - 8))
                 })
                 .transpose()?;
@@ -787,6 +863,15 @@ impl Transfers {
                 .as_ref()
                 .map(|(name, max_rows)| {
                     let (address, nbytes) = resolve_mailbox(name)?;
+                    let required = max_rows
+                        .checked_add(2)
+                        .and_then(|slots| slots.checked_mul(std::mem::size_of::<i64>()))
+                        .ok_or("n-gram prefetch mailbox exceeds host range")?;
+                    if nbytes < required {
+                        return Err(
+                            "n-gram prefetch mailbox is smaller than declared capacity".into(),
+                        );
+                    }
                     Ok::<_, Error>(AdvisoryMailbox {
                         address,
                         count: address + nbytes - 16,
@@ -991,26 +1076,109 @@ mod tests {
         assert!(state.prepare(1, 1, 24, 2).is_err());
     }
 
-    #[test]
-    fn device_request_wait_observes_publication_and_cancellation() {
-        let ids = [17i64, 31, 47];
-        let flag = AtomicU64::new(0);
-        let cancelled = AtomicBool::new(false);
-        let request = || Requests::Device {
+    /// A device row set whose publication flag and cancellation the test owns.
+    fn device_request(flag: &AtomicU64, ids: &[i64]) -> Requests {
+        Requests::Device {
             address: ids.as_ptr() as usize,
-            flag: &flag as *const AtomicU64 as usize,
+            flag: flag as *const AtomicU64 as usize,
             sequence: 7,
             rows: ids.len(),
             advisory: None,
-        };
+        }
+    }
+
+    /// Waits out the spin budget on any host, so a flag stored after it is stored
+    /// while the reader is napping.
+    const AFTER_SPIN: Duration = Duration::from_millis(5);
+
+    #[test]
+    fn device_request_wait_returns_ids_already_published() {
+        let ids = [17i64, 31, 47];
+        let flag = AtomicU64::new(7);
+        assert_eq!(
+            device_request(&flag, &ids)
+                .read(&AtomicBool::new(false))
+                .unwrap(),
+            ids
+        );
+    }
+
+    #[test]
+    fn device_request_wait_returns_ids_published_after_the_spin() {
+        let ids = [17i64, 31, 47];
+        let flag = AtomicU64::new(0);
         thread::scope(|scope| {
-            let worker = scope.spawn(|| request().read(&cancelled));
+            let worker = scope.spawn(|| device_request(&flag, &ids).read(&AtomicBool::new(false)));
+            thread::sleep(AFTER_SPIN);
             flag.store(7, Ordering::Release);
             assert_eq!(worker.join().unwrap().unwrap(), ids);
         });
-        flag.store(0, Ordering::Release);
-        cancelled.store(true, Ordering::Release);
-        assert!(request().read(&cancelled).is_err());
+    }
+
+    #[test]
+    fn device_request_wait_observes_cancellation_before_publication() {
+        let ids = [17i64, 31, 47];
+        let flag = AtomicU64::new(0);
+        assert!(
+            device_request(&flag, &ids)
+                .read(&AtomicBool::new(true))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn device_request_wait_observes_cancellation_after_the_spin() {
+        let ids = [17i64, 31, 47];
+        let flag = AtomicU64::new(0);
+        let cancelled = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| device_request(&flag, &ids).read(&cancelled));
+            thread::sleep(AFTER_SPIN);
+            cancelled.store(true, Ordering::Release);
+            assert!(worker.join().unwrap().is_err());
+        });
+    }
+
+    #[test]
+    fn wait_ready_backoff_naps_until_publication_or_cancellation_and_resets() {
+        let ids = [5i64, 9, 13];
+        let flag = AtomicU64::new(0);
+        let cancelled = AtomicBool::new(false);
+        let (sender, receiver) = mpsc::sync_channel::<Job>(STAGING_FRAMES);
+        sender
+            .send(Job {
+                frame: 0,
+                generation: 1,
+                requests: device_request(&flag, &ids),
+            })
+            .unwrap();
+        let rounds = thread::scope(|scope| {
+            let cancelled = &cancelled;
+            let worker = scope.spawn(move || {
+                let mut held = None;
+                let mut wait = WaitBackoff::new();
+                loop {
+                    match next_reader_action(&mut held, &receiver, false, cancelled) {
+                        ReaderAction::WaitReady => wait.step(),
+                        ReaderAction::Gather => {
+                            let spins = wait.spins;
+                            wait.reset();
+                            assert_eq!(wait.spins, 0);
+                            return (spins, held.take().unwrap().requests.read(cancelled).unwrap());
+                        }
+                        other => panic!("unexpected action {other:?}"),
+                    }
+                }
+            });
+            thread::sleep(AFTER_SPIN);
+            flag.store(7, Ordering::Release);
+            worker.join().unwrap()
+        });
+        assert!(
+            rounds.0 > SPIN_ROUNDS,
+            "expected WaitReady to enter nap phase"
+        );
+        assert_eq!(rounds.1, ids);
     }
 
     #[test]
