@@ -314,6 +314,15 @@ impl Bootstrap {
                 .ok_or("served_names must contain strings")?,
             Some(_) => return Err("served_names must be an array".into()),
         };
+        let overlays: Vec<crate::overlay::ServedOverlay> = match object.get("overlays") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(value) => serde_json::from_value(value.clone()).map_err(|error| {
+                crate::ExecutionError::Manifest(crate::Failure::caused_by(
+                    format!("invalid server configuration overlays: {error}"),
+                    error,
+                ))
+            })?,
+        };
         let mut scheduling_policy = match object.get("scheduler_policy") {
             None => crate::scheduler::PolicyConfig::default(),
             Some(Value::String(value)) if value == "balanced" => crate::scheduler::PolicyConfig::default(),
@@ -357,6 +366,7 @@ impl Bootstrap {
             },
             api_key: Some(optional_text("api_key")?).filter(|key| !key.is_empty()),
             served_names,
+            overlays,
             context_hint: optional_text("context_hint")?,
             capacity_hint: optional_text("capacity_hint")?,
             bind: object
@@ -403,6 +413,7 @@ impl Bootstrap {
                 })?,
         };
         server.validate_thinking_budget(&frontend, &model)?;
+        server.validate_overlays(&model)?;
         Ok(Self {
             model,
             frontend,
@@ -440,6 +451,75 @@ impl ServerConfig {
                 .ok_or(unsupported)?;
         }
         Ok(())
+    }
+
+    pub(super) fn validate_overlays(
+        &self,
+        model: &ModelConfig,
+    ) -> Result<Vec<super::ResolvedOverlay>> {
+        if self.overlays.is_empty() {
+            return Ok(Vec::new());
+        }
+        let parameter = model
+            .contract
+            .core_parameters
+            .iter()
+            .find(|p| p.name == crate::overlay::OVERLAY_SLOT_PARAMETER)
+            .ok_or_else(|| {
+                crate::ExecutionError::Manifest(crate::Failure::new(format!(
+                    "runtime overlays require core parameter {:?}",
+                    crate::overlay::OVERLAY_SLOT_PARAMETER
+                )))
+            })?;
+        let base_names: std::collections::HashSet<&str> = std::iter::once(model.model_id.as_str())
+            .chain(self.served_names.iter().map(String::as_str))
+            .filter(|name| !name.is_empty())
+            .collect();
+        let mut seen_names = std::collections::HashSet::with_capacity(self.overlays.len());
+        let mut seen_slots = std::collections::HashSet::with_capacity(self.overlays.len());
+        let mut resolved = Vec::with_capacity(self.overlays.len());
+        for overlay in &self.overlays {
+            if overlay.name.trim().is_empty() {
+                return Err("runtime overlay name must not be empty".into());
+            }
+            if base_names.contains(overlay.name.as_str()) {
+                return Err(format!(
+                    "runtime overlay name {:?} collides with a base model name",
+                    overlay.name
+                )
+                .into());
+            }
+            if !seen_names.insert(overlay.name.as_str()) {
+                return Err(format!("duplicate runtime overlay name {:?}", overlay.name).into());
+            }
+            if overlay.slot == 0 {
+                return Err(format!(
+                    "runtime overlay {:?} must use a positive slot (>= 1)",
+                    overlay.name
+                )
+                .into());
+            }
+            if !seen_slots.insert(overlay.slot) {
+                return Err(format!("duplicate runtime overlay slot {}", overlay.slot).into());
+            }
+            let slot_f32 = overlay.slot as f32;
+            if let Some(range) = parameter.range {
+                if slot_f32 < range.min || slot_f32 > range.max {
+                    return Err(format!(
+                        "runtime overlay {:?} slot {} exceeds core overlay capacity {}",
+                        overlay.name, overlay.slot, range.max
+                    )
+                    .into());
+                }
+            }
+            let digest = overlay.digest()?;
+            resolved.push(super::ResolvedOverlay {
+                name: overlay.name.clone(),
+                slot: overlay.slot,
+                digest,
+            });
+        }
+        Ok(resolved)
     }
 }
 
@@ -896,6 +976,88 @@ mod tests {
                 .to_string()
                 .contains("invalid prepared frontend settings"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn validate_overlays_enforces_contract_slots_and_unique_names() {
+        let mut model =
+            crate::frontend::test_support::model_config(crate::model::testing::metadata());
+        model.model_id = "org/ds41".into();
+        let mut server = ServerConfig {
+            served_names: vec!["ds41-stock".into()],
+            ..Default::default()
+        };
+        assert!(server.validate_overlays(&model).unwrap().is_empty());
+
+        let valid = crate::overlay::ServedOverlay {
+            name: "ds41-ablit".into(),
+            slot: 1,
+            sha256: "ab".repeat(32),
+        };
+        server.overlays = vec![valid.clone()];
+        // Missing overlay_slot parameter -> fail closed.
+        assert!(
+            server
+                .validate_overlays(&model)
+                .unwrap_err()
+                .to_string()
+                .contains("overlay_slot")
+        );
+
+        model.contract.core_parameters = vec![crate::model::contract::CoreParameter {
+            name: crate::overlay::OVERLAY_SLOT_PARAMETER.into(),
+            default_value: 0.0,
+            range: Some(crate::model::contract::CoreParameterRange { min: 0.0, max: 2.0 }),
+        }];
+        let resolved = server.validate_overlays(&model).unwrap();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].slot, 1);
+        assert_eq!(resolved[0].digest, [0xab; 32]);
+
+        // Name collision with served_names or model_id -> rejected.
+        for collide in ["ds41-stock", "org/ds41"] {
+            server.overlays = vec![crate::overlay::ServedOverlay {
+                name: collide.into(),
+                slot: 1,
+                sha256: "ab".repeat(32),
+            }];
+            assert!(
+                server
+                    .validate_overlays(&model)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("collides")
+            );
+        }
+        // Out-of-range slot -> rejected.
+        server.overlays = vec![crate::overlay::ServedOverlay {
+            name: "ds41-too-high".into(),
+            slot: 3,
+            sha256: "ab".repeat(32),
+        }];
+        assert!(
+            server
+                .validate_overlays(&model)
+                .unwrap_err()
+                .to_string()
+                .contains("exceeds core overlay capacity")
+        );
+        // Duplicate slot -> rejected.
+        server.overlays = vec![
+            valid.clone(),
+            crate::overlay::ServedOverlay {
+                name: "ds41-second".into(),
+                slot: 1,
+                sha256: "cd".repeat(32),
+            },
+        ];
+        assert!(
+            server
+                .validate_overlays(&model)
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate runtime overlay slot")
         );
     }
 }

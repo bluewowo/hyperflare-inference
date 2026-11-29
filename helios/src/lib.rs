@@ -17,6 +17,7 @@ pub mod grammar;
 pub mod model;
 mod numa;
 pub mod offload;
+pub mod overlay;
 mod os;
 #[cfg(feature = "server")]
 pub mod output;

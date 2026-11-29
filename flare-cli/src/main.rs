@@ -318,6 +318,37 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             };
         NativeModel::load_agreeing(authorized, &local_devices, &options, &progress, agreement)?
     };
+    let served_overlays = if !args.serving.overlays.is_empty() {
+        let phase = progress.phase("Load runtime overlays", None);
+        let manifests = owner.manifests()?;
+        let first_manifest = manifests
+            .first()
+            .ok_or("loaded core has no rank manifest")?;
+        let packed =
+            flare_helios::overlay::pack_overlays(&args.serving.overlays, first_manifest)?;
+        owner.upload_buffer_all_ranks(
+            flare_helios::overlay::OVERLAY_META_BUFFER,
+            &packed.meta_bytes,
+        )?;
+        owner.upload_buffer_all_ranks(
+            flare_helios::overlay::OVERLAY_SCALES_BUFFER,
+            &packed.scales_bytes,
+        )?;
+        owner.upload_buffer_all_ranks(
+            flare_helios::overlay::OVERLAY_POOL_BUFFER,
+            &packed.pool_bytes,
+        )?;
+        phase.finish(format!(
+            "{} overlay{} · {}/{} vectors",
+            packed.served.len(),
+            if packed.served.len() == 1 { "" } else { "s" },
+            packed.used_vectors,
+            packed.pool_vectors,
+        ));
+        packed.served
+    } else {
+        Vec::new()
+    };
     let cluster = match (owner.cluster().cloned(), membership, rendezvous) {
         (Some(cluster), Some(membership), Some(address)) => Some((cluster, membership, address)),
         (None, None, None) => None,
@@ -349,6 +380,9 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     }
     if let Some(name) = args.served_model_name {
         config["served_names"] = serde_json::json!([name]);
+    }
+    if !served_overlays.is_empty() {
+        config["overlays"] = serde_json::to_value(&served_overlays)?;
     }
     config["api_key"] = key.into();
     config["thinking_token_budget"] = serde_json::json!(configuration.thinking_token_budget());
