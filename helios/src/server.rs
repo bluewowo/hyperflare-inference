@@ -122,6 +122,8 @@ pub struct ServerConfig {
     pub api_key: Option<String>,
     /// Names requests may use for the model in addition to its identifier.
     pub served_names: Vec<String>,
+    /// Runtime-loaded low-rank overlays exposed as separate selectable model names.
+    pub overlays: Vec<crate::overlay::ServedOverlay>,
     /// Default reasoning-token cap for conversational requests without a budget.
     pub thinking_token_budget: Option<u32>,
     /// Setting that raises the per-request context, appended to context rejections.
@@ -141,6 +143,7 @@ impl Default for ServerConfig {
             max_body_bytes: 32 * 1024 * 1024,
             api_key: None,
             served_names: Vec::new(),
+            overlays: Vec::new(),
             thinking_token_budget: None,
             context_hint: String::new(),
             capacity_hint: String::new(),
@@ -150,6 +153,21 @@ impl Default for ServerConfig {
 }
 const GENERATED_WINDOW: Duration = Duration::from_secs(60);
 const GENERATED_SAMPLE_PERIOD: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Debug)]
+pub(super) struct ResolvedOverlay {
+    pub name: String,
+    pub slot: u32,
+    pub digest: [u8; 32],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ModelSelection {
+    pub response_model: String,
+    pub overlay_slot: Option<u32>,
+    pub overlay_digest: Option<[u8; 32]>,
+}
+
 struct HttpState {
     first_response: Arc<latency::FirstResponseSamples>,
     log_to_stderr: bool,
@@ -170,6 +188,8 @@ struct HttpState {
     context_hint: String,
     capacity_hint: String,
     response_model: String,
+    base_names: std::collections::HashSet<String>,
+    overlays: Vec<ResolvedOverlay>,
     started: Instant,
     generated: Mutex<VecDeque<(Instant, u64)>>,
     accepting: Mutex<bool>,
@@ -199,6 +219,86 @@ impl HttpState {
             _ => 0,
         }
     }
+
+    pub(super) fn resolve_request_model(
+        &self,
+        body: &Value,
+        requested_core_params: Option<&crate::model::CoreParameters>,
+    ) -> std::result::Result<ModelSelection, (StatusCode, String)> {
+        resolve_model_selection(
+            &self.response_model,
+            &self.base_names,
+            &self.overlays,
+            body,
+            requested_core_params,
+        )
+    }
+}
+
+pub(super) fn resolve_model_selection(
+    response_model: &str,
+    base_names: &std::collections::HashSet<String>,
+    overlays: &[ResolvedOverlay],
+    body: &Value,
+    requested_core_params: Option<&crate::model::CoreParameters>,
+) -> std::result::Result<ModelSelection, (StatusCode, String)> {
+    if overlays.is_empty() {
+        return Ok(ModelSelection {
+            response_model: response_model.to_owned(),
+            overlay_slot: None,
+            overlay_digest: None,
+        });
+    }
+    if requested_core_params
+        .is_some_and(|params| params.contains_key(crate::overlay::OVERLAY_SLOT_PARAMETER))
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "{} is controlled by the selected model name",
+                crate::overlay::OVERLAY_SLOT_PARAMETER
+            ),
+        ));
+    }
+    let requested = match body.get("model") {
+        None | Some(Value::Null) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "model is required when runtime overlays are loaded".into(),
+            ));
+        }
+        Some(Value::String(name)) if !name.trim().is_empty() => name.as_str(),
+        Some(Value::String(_)) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "model must not be empty".into(),
+            ));
+        }
+        Some(_) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "model must be a string".into(),
+            ));
+        }
+    };
+    if let Some(overlay) = overlays.iter().find(|ov| ov.name == requested) {
+        return Ok(ModelSelection {
+            response_model: overlay.name.clone(),
+            overlay_slot: Some(overlay.slot),
+            overlay_digest: Some(overlay.digest),
+        });
+    }
+    if base_names.contains(requested) {
+        return Ok(ModelSelection {
+            response_model: response_model.to_owned(),
+            overlay_slot: Some(0),
+            overlay_digest: None,
+        });
+    }
+    Err((
+        StatusCode::NOT_FOUND,
+        format!("The model `{requested}` does not exist."),
+    ))
 }
 
 pub struct Server {
@@ -280,6 +380,7 @@ impl Server {
         let delimiters =
             crate::model::reasoning_delimiter_tokens(&frontend, &model.contract.frontend)?;
         config.validate_thinking_budget(&frontend, &model)?;
+        let resolved_overlays = config.validate_overlays(&model)?;
         let grammar = Arc::new(crate::grammar::GrammarCompiler::new(
             frontend.tokenizer(),
             model.contract.vocabulary,
@@ -328,6 +429,12 @@ impl Server {
             context_hint: config.context_hint.clone(),
             capacity_hint: config.capacity_hint.clone(),
             response_model: models::response_name(model.config(), &config.served_names).to_owned(),
+            base_names: std::iter::once(&model.config().model_id)
+                .chain(&config.served_names)
+                .filter(|name| !name.is_empty())
+                .cloned()
+                .collect(),
+            overlays: resolved_overlays,
             started: Instant::now(),
             generated: Mutex::new(VecDeque::new()),
             accepting: Mutex::new(true),
@@ -357,7 +464,12 @@ impl Server {
                             sampler.sample_generated();
                         }
                     });
-                    let router = router(state, &config.served_names, config.max_body_bytes);
+                    let router = router(
+                        state,
+                        &config.served_names,
+                        &config.overlays,
+                        config.max_body_bytes,
+                    );
                     let listener = match tokio::net::TcpListener::bind(config.bind).await {
                         Ok(listener) => listener,
                         Err(error) => {
@@ -571,11 +683,17 @@ impl Drop for Server {
 
 /// Routes generation and model discovery behind API-key authentication; health
 /// and metrics expose no request content and stay unauthenticated.
-fn router(state: Arc<HttpState>, served_names: &[String], max_body_bytes: usize) -> Router {
+fn router(
+    state: Arc<HttpState>,
+    served_names: &[String],
+    overlays: &[crate::overlay::ServedOverlay],
+    max_body_bytes: usize,
+) -> Router {
     Router::new()
         .merge(models::router(
             state.model.config(),
             served_names,
+            overlays,
             state.thinking_token_budget,
         ))
         .route("/v1/chat/completions", post(http::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))

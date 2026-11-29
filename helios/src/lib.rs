@@ -16,6 +16,7 @@ pub mod execution;
 pub mod grammar;
 pub mod model;
 pub mod offload;
+pub mod overlay;
 mod os;
 #[cfg(any(feature = "server", all(kani, feature = "runtime-core")))]
 #[cfg_attr(all(kani, not(feature = "server")), allow(dead_code))]

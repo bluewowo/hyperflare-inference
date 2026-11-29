@@ -42,14 +42,37 @@ impl PrefixHistory {
         identity: [u8; 32],
         parameters: impl IntoIterator<Item = (&'a str, f32)>,
     ) -> Self {
+        Self::with_core_parameters_and_salt(identity, parameters, None)
+    }
+
+    /// Builds a prefix history salted by both declared core parameters and an
+    /// optional runtime-overlay file digest (SHA-256).
+    ///
+    /// When `overlay_digest` is `None`, the root digest is bit-identical to
+    /// [`Self::with_core_parameters`]. When `Some(digest)`, `"overlay_slot"` is
+    /// superseded by the immutable content digest so prefix caches isolate
+    /// distinct overlays even across restarts and survive CLI slot reordering.
+    pub fn with_core_parameters_and_salt<'a>(
+        identity: [u8; 32],
+        parameters: impl IntoIterator<Item = (&'a str, f32)>,
+        overlay_digest: Option<[u8; 32]>,
+    ) -> Self {
         let mut hash = Blake2b::<U16>::new();
         hash.update(b"flare-prefix-root-v1\0");
         hash.update(identity);
         for (name, value) in parameters {
+            if overlay_digest.is_some() && name == crate::overlay::OVERLAY_SLOT_PARAMETER {
+                continue;
+            }
             let value = crate::model::contract::canonical_core_parameter(value);
             hash.update((name.len() as u64).to_le_bytes());
             hash.update(name.as_bytes());
             hash.update(value.to_bits().to_le_bytes());
+        }
+        if let Some(digest) = overlay_digest {
+            hash.update(u64::MAX.to_le_bytes());
+            hash.update(b"flare-overlay-sha256-v1\0");
+            hash.update(digest);
         }
         Self {
             identity,
@@ -180,5 +203,57 @@ impl flare_selene::History for PrefixHistory {
 
     fn aligned_boundaries(&self) -> &[PrefixKey] {
         PrefixHistory::aligned_boundaries(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlay_salt_isolates_variants_and_survives_slot_reordering() {
+        let id = [0x42u8; 32];
+        let d1 = [0x11u8; 32];
+        let d2 = [0x22u8; 32];
+        let tokens = vec![7u32; HASH_BLOCK_TOKENS];
+
+        let mut stock_legacy =
+            PrefixHistory::with_core_parameters(id, [("overlay_slot", 0.0)]);
+        let mut stock_none = PrefixHistory::with_core_parameters_and_salt(
+            id,
+            [("overlay_slot", 0.0)],
+            None,
+        );
+        let mut ov1_slot1 = PrefixHistory::with_core_parameters_and_salt(
+            id,
+            [("overlay_slot", 1.0)],
+            Some(d1),
+        );
+        let mut ov1_slot2 = PrefixHistory::with_core_parameters_and_salt(
+            id,
+            [("overlay_slot", 2.0)],
+            Some(d1),
+        );
+        let mut ov2_slot1 = PrefixHistory::with_core_parameters_and_salt(
+            id,
+            [("overlay_slot", 1.0)],
+            Some(d2),
+        );
+        for h in [
+            &mut stock_legacy,
+            &mut stock_none,
+            &mut ov1_slot1,
+            &mut ov1_slot2,
+            &mut ov2_slot1,
+        ] {
+            h.append(&tokens, &[]).unwrap();
+        }
+        // Stock with salt=None is bit-identical to upstream with_core_parameters.
+        assert_eq!(stock_legacy.key_at(64), stock_none.key_at(64));
+        // Stock vs overlay 1 vs overlay 2 are all strictly isolated.
+        assert_ne!(stock_none.key_at(64), ov1_slot1.key_at(64));
+        assert_ne!(ov1_slot1.key_at(64), ov2_slot1.key_at(64));
+        // Same overlay loaded at a different slot preserves prefix cache hits.
+        assert_eq!(ov1_slot1.key_at(64), ov1_slot2.key_at(64));
     }
 }

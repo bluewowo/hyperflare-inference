@@ -187,6 +187,14 @@ pub(in crate::server) async fn generate(
     let prepared = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let _ingress = preparation_ingress;
+        let selection = prepare_state
+            .resolve_request_model(&body, None)
+            .map_err(|(status, message)| (status, protocol::Protocol::Chat.error(status, message)))?;
+        let response_model = if selection.overlay_slot.is_some() {
+            selection.response_model.clone()
+        } else {
+            prepare_state.model.config().model_id.clone()
+        };
         let response_questions = body["questions"].clone();
         let (input, questions, assets) = if decisions {
             let (input, questions) = adapter::parse(body).map_err(|error| {
@@ -212,21 +220,28 @@ pub(in crate::server) async fn generate(
             })?;
             (parsed.state, questions, assets)
         };
-        let prompts =
-            prepare_questions(&prepare_state, &input, &questions, &assets).map_err(|error| {
-                let error = match error {
-                    Error::Admission(_) => error,
-                    _ => error.admission_context(AdmissionError::Invalid),
-                };
-                (
-                    crate::server::status(&error),
-                    protocol::Protocol::Chat.failure(&error),
-                )
-            })?;
-        Ok::<_, (StatusCode, Value)>((response_questions, prompts))
+        let prompts = prepare_questions(
+            &prepare_state,
+            &input,
+            &questions,
+            &assets,
+            selection.overlay_slot,
+            selection.overlay_digest,
+        )
+        .map_err(|error| {
+            let error = match error {
+                Error::Admission(_) => error,
+                _ => error.admission_context(AdmissionError::Invalid),
+            };
+            (
+                crate::server::status(&error),
+                protocol::Protocol::Chat.failure(&error),
+            )
+        })?;
+        Ok::<_, (StatusCode, Value)>((response_model, response_questions, prompts))
     })
     .await;
-    let (response_questions, prompts) = match prepared {
+    let (response_model, response_questions, prompts) = match prepared {
         Ok(Ok(value)) => value,
         Ok(Err((status, body))) => return (status, Json(body)).into_response(),
         Err(error) => {
@@ -270,7 +285,7 @@ pub(in crate::server) async fn generate(
                 json!({"input_tokens":usage[0],"output_tokens":usage[2]})
             };
             Json(
-                json!({"model":state.model.config().model_id,"answers":answers,
+                json!({"model":response_model,"answers":answers,
                 "usage":usage}),
             )
             .into_response()
@@ -714,6 +729,8 @@ fn prepare_questions(
     input: &Value,
     questions: &[Question],
     assets: &Map<String, Value>,
+    overlay_slot: Option<u32>,
+    overlay_digest: Option<[u8; 32]>,
 ) -> Result<Vec<Prompt>> {
     let config = state.model.config();
     if config.logprob_token_id_capacity == 0 {
@@ -798,7 +815,13 @@ fn prepare_questions(
                 continue;
             }
             decoded.request.options.logprobs.as_mut().unwrap().ids = ids;
-            let prepared = request::prepare_inference_cached(
+            if let Some(slot) = overlay_slot {
+                decoded.request.options.core_parameters.insert(
+                    crate::overlay::OVERLAY_SLOT_PARAMETER.into(),
+                    slot as f32,
+                );
+            }
+            let mut prepared = request::prepare_inference_cached(
                 &state.frontend,
                 state.images.as_deref(),
                 &state.grammar,
@@ -808,6 +831,7 @@ fn prepare_questions(
                 false,
                 state.model.input_store(),
             )?;
+            prepared.prompt.overlay_digest = overlay_digest;
             if prepared.rendered_prompt != rendered.text
                 || prepared.output.as_ref().is_none_or(|output| {
                     output.content.start != crate::output::tagged::OutputStart::Content

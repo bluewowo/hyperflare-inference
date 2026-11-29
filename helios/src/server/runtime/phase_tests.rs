@@ -213,6 +213,7 @@ impl Fixture {
             conditioning: vec![],
             sampling: SamplingParameters::default(),
             core_parameters: Default::default(),
+            overlay_digest: None,
             max_new_tokens: limit,
             reasoning_cut: None,
             stop_sequences: vec![],
@@ -4177,6 +4178,12 @@ fn http_state_for(
     });
     let response_model =
         super::super::models::response_name(model.config(), served_names).to_owned();
+    let base_names: std::collections::HashSet<String> =
+        std::iter::once(&model.config().model_id)
+            .chain(served_names)
+            .filter(|name| !name.is_empty())
+            .cloned()
+            .collect();
     Arc::new(HttpState {
         first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
         log_to_stderr: false,
@@ -4196,6 +4203,8 @@ fn http_state_for(
         context_hint: String::new(),
         capacity_hint: String::new(),
         response_model,
+        base_names,
+        overlays: Vec::new(),
         started: std::time::Instant::now(),
         generated: Default::default(),
         accepting: Mutex::new(true),
@@ -5132,7 +5141,7 @@ async fn chat_stream_flushes_headers_over_tcp_before_admission_or_tokens() {
     let state = http_state(sender, None);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let router = super::super::router(state, &[], 65536);
+    let router = super::super::router(state, &[], &[], 65536);
     let server = tokio::spawn(async move { axum::serve(listener, router).await });
     let client = tokio::task::spawn_blocking(move || {
         let mut socket = std::net::TcpStream::connect(address).unwrap();
@@ -5200,7 +5209,7 @@ async fn http_pause_rejects_before_body_preparation_and_resume_restores_validati
     let state = http_state(sender, None);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let router = super::super::router(state.clone(), &[], 65536);
+    let router = super::super::router(state.clone(), &[], &[], 65536);
     let serving = tokio::spawn(async move { axum::serve(listener, router).await });
     for (accepting, expected) in [(false, "503"), (true, "400")] {
         *state.accepting.lock().unwrap() = accepting;
@@ -5238,7 +5247,7 @@ async fn ollama_discovery_uses_bearer_auth_without_generation_admission() {
         .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let router = super::super::router(state, &["discovery-model".into()], 1024);
+    let router = super::super::router(state, &["discovery-model".into()], &[], 1024);
     let server = tokio::spawn(async move { axum::serve(listener, router).await });
     let result = tokio::task::spawn_blocking(move || {
         for (method, path, body) in [
@@ -5287,7 +5296,7 @@ async fn metrics_route_serves_prometheus_or_json_without_the_api_key() {
     state.model.metrics().progress(10, 3, 0, 0, 0, 0);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let router = super::super::router(state.clone(), &[], 65536);
+    let router = super::super::router(state.clone(), &[], &[], 65536);
     let server = tokio::spawn(async move { axum::serve(listener, router).await });
     let get = |path: &'static str, accept: Option<&'static str>| {
         tokio::task::spawn_blocking(move || {
@@ -6846,4 +6855,76 @@ fn core_parameter_preemption_preserves_prefix_identity_and_packed_value_on_forwa
         })
         .unwrap();
     assert_eq!(upload.bytes, 0.75f32.to_le_bytes());
+}
+
+#[test]
+fn runtime_overlay_digest_isolates_host_prefix_hits_across_restarts() {
+    let mut fixture = Fixture::new();
+    fixture.config.contract = crate::model::testing::metadata();
+    fixture.config.contract.core_parameters = vec![crate::model::contract::CoreParameter {
+        name: crate::overlay::OVERLAY_SLOT_PARAMETER.into(),
+        default_value: 0.0,
+        range: Some(crate::model::contract::CoreParameterRange { min: 0.0, max: 4.0 }),
+    }];
+    for graph in &mut fixture.config.contract.graphs {
+        if !matches!(
+            graph.kind,
+            crate::model::contract::GraphOperation::Prefill
+                | crate::model::contract::GraphOperation::TerminalPrefill
+                | crate::model::contract::GraphOperation::ScoredPrefill
+                | crate::model::contract::GraphOperation::Resume
+                | crate::model::contract::GraphOperation::Decode
+                | crate::model::contract::GraphOperation::Speculative
+                | crate::model::contract::GraphOperation::Mixed
+        ) {
+            continue;
+        }
+        let mut binding = crate::model::testing::binding(
+            crate::overlay::OVERLAY_SLOT_PARAMETER,
+            crate::model::contract::ValueSource::CoreParameter,
+            crate::model::contract::InputIndexing::RequestRow,
+            0,
+            0,
+        );
+        binding.parameter = crate::overlay::OVERLAY_SLOT_PARAMETER.into();
+        graph.inputs.push(binding);
+    }
+    let tokens = vec![7u32; 70];
+    let digest_a = [0xAAu8; 32];
+    let digest_b = [0xBBu8; 32];
+
+    let mut history_a = crate::cache::PrefixHistory::with_core_parameters_and_salt(
+        fixture.config.identity,
+        [(crate::overlay::OVERLAY_SLOT_PARAMETER, 1.0)],
+        Some(digest_a),
+    );
+    history_a.append(&tokens, &[]).unwrap();
+
+    // Case 1: Same overlay file (digest_a) loaded at slot 2 hits the cached prefix from slot 1!
+    let (sender, receiver) = mpsc::channel();
+    let (mut hit_req, _gen1) = fixture.incoming(tokens.clone(), 2);
+    hit_req.prompt.core_parameters =
+        std::collections::BTreeMap::from([(crate::overlay::OVERLAY_SLOT_PARAMETER.into(), 2.0)]);
+    hit_req.prompt.overlay_digest = Some(digest_a);
+
+    let mut worker = fixture.worker(receiver);
+    worker.attach_store(Some(Box::new(FakeStore::new(Some(host_hit(&history_a, 64))))));
+    sender.send(vec![hit_req]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let handle = worker.active[0].as_ref().unwrap().request;
+    assert_eq!(worker.scheduler.request(handle).unwrap().reused_prompt_tokens(), 64);
+
+    // Case 2: Different overlay file (digest_b) at the SAME slot 1 misses overlay_a's prefix!
+    let (sender2, receiver2) = mpsc::channel();
+    let (mut miss_req, _gen2) = fixture.incoming(tokens, 2);
+    miss_req.prompt.core_parameters =
+        std::collections::BTreeMap::from([(crate::overlay::OVERLAY_SLOT_PARAMETER.into(), 1.0)]);
+    miss_req.prompt.overlay_digest = Some(digest_b);
+
+    let mut worker2 = fixture.worker(receiver2);
+    worker2.attach_store(Some(Box::new(FakeStore::new(Some(host_hit(&history_a, 64))))));
+    sender2.send(vec![miss_req]).unwrap();
+    assert_eq!(worker2.admit().unwrap(), ControlFlow::Continue(true));
+    let handle2 = worker2.active[0].as_ref().unwrap().request;
+    assert_eq!(worker2.scheduler.request(handle2).unwrap().reused_prompt_tokens(), 0);
 }

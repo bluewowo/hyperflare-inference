@@ -192,8 +192,23 @@ pub(super) async fn generate(
         let _permit = permit;
         let _ingress = preparation_ingress;
         let body = decode_body(&bytes, &encoding, prepare_state.max_body_bytes)?;
+        let requested_model_value = body.get("model").cloned();
         let mut decoded = protocol::decode(protocol, body, count)
             .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        let model_probe = match requested_model_value {
+            Some(value) => json!({ "model": value }),
+            None => json!({}),
+        };
+        let selection = prepare_state.resolve_request_model(
+            &model_probe,
+            Some(&decoded.request.options.core_parameters),
+        )?;
+        if let Some(slot) = selection.overlay_slot {
+            decoded.request.options.core_parameters.insert(
+                crate::overlay::OVERLAY_SLOT_PARAMETER.into(),
+                slot as f32,
+            );
+        }
         if protocol != Protocol::Completions {
             decoded.request.options.thinking_budget =
                 decoded.request.options.thinking_budget.or(prepare_state
@@ -247,36 +262,44 @@ pub(super) async fn generate(
             .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
         let mut prepared = Vec::with_capacity(size);
         for index in 0..size {
-            prepared.push(
-                request::prepare_validated_inference(
-                    &prepare_state.frontend,
-                    prepare_state.images.as_deref(),
-                    &prepare_state.grammar,
-                    prepare_state.model.config(),
-                    &decoded.request,
-                    index,
-                    count,
-                    prepare_state.model.input_store(),
+            let mut item = request::prepare_validated_inference(
+                &prepare_state.frontend,
+                prepare_state.images.as_deref(),
+                &prepare_state.grammar,
+                prepare_state.model.config(),
+                &decoded.request,
+                index,
+                count,
+                prepare_state.model.input_store(),
+            )
+            .map_err(|e| {
+                rejection_details(
+                    &prepare_state,
+                    match e {
+                        Error::Admission(_) => e,
+                        _ => e.admission_context(AdmissionError::Invalid),
+                    },
                 )
-                .map_err(|e| {
-                    rejection_details(
-                        &prepare_state,
-                        match e {
-                            Error::Admission(_) => e,
-                            _ => e.admission_context(AdmissionError::Invalid),
-                        },
-                    )
-                })?,
-            );
+            })?;
+            item.prompt.overlay_digest = selection.overlay_digest;
+            prepared.push(item);
         }
-        Ok((decoded, prepared, extra, tool_grammars, strict_validators))
+        Ok((
+            decoded,
+            prepared,
+            extra,
+            tool_grammars,
+            strict_validators,
+            selection.response_model,
+        ))
     })
     .await;
-    let (decoded, prepared, extra, tool_grammars, strict_validators) = match preparation {
-        Ok(Ok(v)) => v,
-        Ok(Err((status, message))) => return error(protocol, status, message),
-        Err(e) => return error(protocol, StatusCode::INTERNAL_SERVER_ERROR, e),
-    };
+    let (decoded, prepared, extra, tool_grammars, strict_validators, response_model) =
+        match preparation {
+            Ok(Ok(v)) => v,
+            Ok(Err((status, message))) => return error(protocol, status, message),
+            Err(e) => return error(protocol, StatusCode::INTERNAL_SERVER_ERROR, e),
+        };
     if count {
         return Json(json!({"input_tokens":prepared[0].prompt.tokens.len()})).into_response();
     }
@@ -358,7 +381,7 @@ pub(super) async fn generate(
     let mut encoder = Encoder::new(
         protocol,
         id.clone(),
-        state.response_model.clone(),
+        response_model.clone(),
         created,
         decoded.request.choices,
         prompt_usage,
@@ -501,7 +524,7 @@ pub(super) async fn generate(
                     }
                     if protocol == Protocol::Chat && observation.token_ids {
                         let mut data = super::observed_chunk(
-                            &id, created, &state.response_model,
+                            &id, created, &response_model,
                             token, timestamp_ns, observation.include_usage);
                         if continuous_usage {
                             data["usage"] = encoder.usage_value();
@@ -700,5 +723,114 @@ mod tests {
             decode_body(b"{", "identity", 100).unwrap_err().0,
             StatusCode::BAD_REQUEST
         );
+    }
+
+    #[test]
+    fn model_selection_routes_overlays_blocks_smuggling_and_fails_closed() {
+        let base_names: std::collections::HashSet<String> =
+            ["org/ds41".into(), "ds41-stock".into()].into_iter().collect();
+        let d1 = [0x11u8; 32];
+        let d2 = [0x22u8; 32];
+        let overlays = vec![
+            ResolvedOverlay {
+                name: "ds41-ablit".into(),
+                slot: 1,
+                digest: d1,
+            },
+            ResolvedOverlay {
+                name: "ds41-warmind".into(),
+                slot: 2,
+                digest: d2,
+            },
+        ];
+
+        // No overlays loaded -> passthrough preserves upstream behavior even without model field.
+        let passthrough = resolve_model_selection(
+            "ds41-stock",
+            &base_names,
+            &[],
+            &json!({}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(passthrough.response_model, "ds41-stock");
+        assert_eq!(passthrough.overlay_slot, None);
+        assert_eq!(passthrough.overlay_digest, None);
+
+        // Base served name and canonical model_id select slot 0 (stock).
+        for base in ["ds41-stock", "org/ds41"] {
+            let selected = resolve_model_selection(
+                "ds41-stock",
+                &base_names,
+                &overlays,
+                &json!({"model": base}),
+                None,
+            )
+            .unwrap();
+            assert_eq!(selected.response_model, "ds41-stock");
+            assert_eq!(selected.overlay_slot, Some(0));
+            assert_eq!(selected.overlay_digest, None);
+        }
+
+        // Overlay names select their exact slot and digest and echo their own model name.
+        let sel1 = resolve_model_selection(
+            "ds41-stock",
+            &base_names,
+            &overlays,
+            &json!({"model": "ds41-ablit"}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(sel1.response_model, "ds41-ablit");
+        assert_eq!(sel1.overlay_slot, Some(1));
+        assert_eq!(sel1.overlay_digest, Some(d1));
+
+        let sel2 = resolve_model_selection(
+            "ds41-stock",
+            &base_names,
+            &overlays,
+            &json!({"model": "ds41-warmind"}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(sel2.response_model, "ds41-warmind");
+        assert_eq!(sel2.overlay_slot, Some(2));
+        assert_eq!(sel2.overlay_digest, Some(d2));
+
+        // Unknown model fails closed with 404.
+        let (status, msg) = resolve_model_selection(
+            "ds41-stock",
+            &base_names,
+            &overlays,
+            &json!({"model": "nonexistent"}),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(msg.contains("nonexistent"));
+
+        // Missing or invalid model fails closed with 400.
+        for body in [json!({}), json!({"model": null}), json!({"model": ""}), json!({"model": 42})] {
+            let (status, _) =
+                resolve_model_selection("ds41-stock", &base_names, &overlays, &body, None)
+                    .unwrap_err();
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+
+        // Smuggling core_parameters.overlay_slot fails closed with 400 even on stock model!
+        let smuggled = std::collections::BTreeMap::from([(
+            crate::overlay::OVERLAY_SLOT_PARAMETER.to_owned(),
+            1.0f32,
+        )]);
+        let (status, msg) = resolve_model_selection(
+            "ds41-stock",
+            &base_names,
+            &overlays,
+            &json!({"model": "ds41-stock"}),
+            Some(&smuggled),
+        )
+        .unwrap_err();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(msg.contains("overlay_slot"));
     }
 }
