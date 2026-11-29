@@ -219,9 +219,18 @@ class Plan:
     online_mxfp8_scope: str | None = None
     # The plan prepares no vision encoder and serves text requests only.
     language_model_only: bool = False
+    # Runtime low-rank overlay capacity (0 disables overlays; 1..16 reserves per-GPU overlay buffers).
+    max_overlays: int = 0
+    overlay_pool_vectors: int = 512
     benchmark_selection: BenchmarkSelection | None = None
 
     def __post_init__(self):
+        if type(self.max_overlays) is not int or not 0 <= self.max_overlays <= 16:
+            raise UsageError(f"--max-overlays must be an integer in 0..16, got {self.max_overlays!r}")
+        if type(self.overlay_pool_vectors) is not int or not 1 <= self.overlay_pool_vectors <= 4096:
+            raise UsageError(
+                f"--overlay-pool-vectors must be an integer in 1..4096, got {self.overlay_pool_vectors!r}"
+            )
         if self.context_parallel_size is not None:
             if (type(self.context_parallel_size) is not int or not 1 <= self.context_parallel_size <= self.world_size
                     or self.world_size % self.context_parallel_size):
@@ -422,6 +431,7 @@ class Plan:
             "tuning_gpus": [gpu.index for gpu in self.tuning_gpus],
             "speculative_token_capacity": self.speculative_token_capacity,
             "online_mxfp8": self.online_mxfp8, "online_mxfp8_scope": self.online_mxfp8_scope, "language_model_only": self.language_model_only,
+            "max_overlays": self.max_overlays, "overlay_pool_vectors": self.overlay_pool_vectors,
             "speculation": None if self.speculation is None else {
                 "draft_tokens": self.speculation.draft_tokens, "adaptive": self.speculation.adaptive,
                 "mtp_only": self.speculation.mtp_only,

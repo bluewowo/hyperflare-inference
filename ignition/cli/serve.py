@@ -209,7 +209,9 @@ def _export_hosts(args):
                    autotune_effort=tuning_effort(configuration, args.autotune_effort),
                    lock_gpu_clocks=args.lock_gpu_clocks, native_dense_activations=args.native_dense_activations,
                    force_moe_decode_a16=configuration.get("preparation.force_moe_decode_a16", args.force_moe_decode_a16).value,
-                   shard_hyperconnections=args.shard_hyperconnections, joint_tuning=args.joint_tuning)
+                   shard_hyperconnections=args.shard_hyperconnections, joint_tuning=args.joint_tuning,
+                   max_overlays=getattr(args, "max_overlays", 0),
+                   overlay_pool_vectors=getattr(args, "overlay_pool_vectors", 512))
     environment.apply(configuration, local, plan.recipe.b12x_environment)
     options = _server_options(configuration, model, plan)
     options.pop("api_key")
@@ -288,7 +290,9 @@ def _prepare(args):
                       expert_scale_compression=args.expert_scale_compression,
                       online_mxfp8=args.online_mxfp8, online_mxfp8_scope=args.online_mxfp8_scope,
                       language_model_only=args.language_model_only,
-                      mla_compute_mode=args.mla_compute_mode)
+                      mla_compute_mode=args.mla_compute_mode,
+                      max_overlays=getattr(args, "max_overlays", 0),
+                      overlay_pool_vectors=getattr(args, "overlay_pool_vectors", 512))
         indices = planning.format_gpus(gpu.index for gpu in plan.gpus)
         # A caller's restriction changes which GPU each index names.
         restricted = "" if host.restriction is None else f" of CUDA_VISIBLE_DEVICES={host.restriction}"
@@ -478,7 +482,9 @@ def debug_serve(args) -> int:
                    autotune_effort=tuning_effort(configuration, args.autotune_effort),
                    lock_gpu_clocks=args.lock_gpu_clocks, native_dense_activations=args.native_dense_activations,
                    force_moe_decode_a16=configuration.get("preparation.force_moe_decode_a16", args.force_moe_decode_a16).value,
-                   shard_hyperconnections=args.shard_hyperconnections, joint_tuning=args.joint_tuning)
+                   shard_hyperconnections=args.shard_hyperconnections, joint_tuning=args.joint_tuning,
+                   max_overlays=getattr(args, "max_overlays", 0),
+                   overlay_pool_vectors=getattr(args, "overlay_pool_vectors", 512))
     if rendezvous is None:
         plan = tuning_devices(plan, host, args.tuning_gpus)
         local = plan.gpus

@@ -309,6 +309,10 @@ def reproduction_arguments(model, plan, *, compiled_forwards, multi_host=False):
         args.append('--row-shard-prefill')
     if plan.row_shard_attention:
         args.append('--row-shard-attention')
+    if getattr(plan, 'max_overlays', 0) > 0:
+        args.extend(['--max-overlays', str(plan.max_overlays)])
+        if getattr(plan, 'overlay_pool_vectors', 512) != 512:
+            args.extend(['--overlay-pool-vectors', str(plan.overlay_pool_vectors)])
     if plan.joint_tuning:
         args.append('--joint-tuning')
     if not plan.stream_overlap and plan.recipe.stream_overlap:
@@ -394,6 +398,9 @@ def from_plan(model, plan, *, compiled_forwards, multi_host=False):
     add('roce_chain', SCOPE_DEPLOYMENT, bool(plan.roce_chain))
     add('roce_ring', SCOPE_DEPLOYMENT, bool(plan.roce_ring))
     add('row_shard_attention', SCOPE_DEPLOYMENT, bool(plan.row_shard_attention))
+    if getattr(plan, 'max_overlays', 0) > 0:
+        add('max_overlays', SCOPE_DEPLOYMENT, int(plan.max_overlays))
+        add('overlay_pool_vectors', SCOPE_DEPLOYMENT, int(getattr(plan, 'overlay_pool_vectors', 512)))
     add('row_shard_prefill', SCOPE_DEPLOYMENT, bool(plan.row_shard_prefill))
     add('shard_hyperconnections', SCOPE_DEPLOYMENT, bool(plan.shard_hyperconnections))
     add('stream_overlap', SCOPE_DEPLOYMENT, bool(plan.stream_overlap))

@@ -173,7 +173,9 @@ def run(args):
         prompt_logprobs=args.prompt_logprobs, expert_scale_compression=args.expert_scale_compression,
         online_mxfp8=args.online_mxfp8, online_mxfp8_scope=args.online_mxfp8_scope,
         language_model_only=args.language_model_only or model.recipe.benchmark_language_model_only,
-        mla_compute_mode=args.mla_compute_mode)
+        mla_compute_mode=args.mla_compute_mode,
+        max_overlays=getattr(args, "max_overlays", 0),
+        overlay_pool_vectors=getattr(args, "overlay_pool_vectors", 512))
     plan = replace(plan, benchmark_selection=BenchmarkSelection(
         batches=settings.batches, contexts=settings.contexts, width=settings.width,
         prefill_chunk=plan.prefill_chunk if settings.prefill else 0, speculation_study=settings.speculation_study,

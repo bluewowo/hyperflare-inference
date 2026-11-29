@@ -275,6 +275,12 @@ def _preparation_arguments(running, *, model_default="defaults.model", recipes=(
     advanced.add_argument("--language-model-only", action="store_true",
                           help="prepare no vision encoder and reject images; its weights and scratch become KV"
                                " pages (recipes with a separable encoder; default: the recipe's image support)")
+    advanced.add_argument("--max-overlays", type=int, default=0, metavar="N",
+                          help="reserve runtime low-rank overlay slots (0 disables overlays; 1..16 enables"
+                               " runtime-loaded --overlay variants via flare run without re-exporting; default: 0)")
+    advanced.add_argument("--overlay-pool-vectors", type=int, default=512, metavar="N",
+                          help="number of shared 5120-d FP32 direction vectors reserved per GPU when"
+                               " --max-overlays > 0 (512 vectors = 10 MiB/GPU; default: 512)")
 
 
 def main(argv=None, *, recipes=(), prog="ignition", source_roots=()) -> int:
